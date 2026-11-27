@@ -1,7 +1,7 @@
-"""여러 미로를 영상 없이 돌려 지표를 한 표로 모으기 (팀원 B)
+"""Run multiple mazes without video and collect the metrics into one table (team member B)
 
-실행 예: python -m experiments.batch_eval --seeds 1 2 3 7 --stereo-mode pyramid
-결과: outputs/batch_<조건>.csv
+Example: python -m experiments.batch_eval --seeds 1 2 3 7 --stereo-mode pyramid
+Output: outputs/batch_<condition>.csv
 """
 import argparse
 import csv
