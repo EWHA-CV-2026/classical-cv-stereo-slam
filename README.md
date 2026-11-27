@@ -1,59 +1,107 @@
-# 고전 CV 기법을 활용한 Depth Camera & SLAM
+# Depth Camera & SLAM with Classical CV
 
-카메라 두 대와 고전 컴퓨터비전 기법만으로 스테레오 Depth 카메라를 직접 구현하고,
-PyBullet 미로에서 LiDAR 없이 지도를 만들며 목적지까지 자율주행
+We build a stereo depth camera from two cameras and classical computer-vision techniques only,
+then use it to map a PyBullet maze and drive to a goal without LiDAR.
 
-로봇은 미로 지도를 모르고 목적지 좌표만 앎. 0.25초마다 좌/우 카메라 영상으로 depth를 직접 계산하고,
-그 depth로 점유 지도를 채운 뒤 A*로 경로를 다시 계획하면서 주행. 정답 depth와 정답 벽은 평가에만 사용
+The robot does not know the maze layout; it only knows the goal coordinates. Every 0.25 s it computes depth
+from the left/right camera images, fills an occupancy map with that depth, and replans its path with A*
+while driving. Ground-truth depth and ground-truth walls are used for evaluation only.
 
-## 파이프라인과 수업 기법
+## Pipeline and Course Techniques
 
-| 단계 | 수업 기법 | 파일 |
+| Step | Course technique | File |
 | --- | --- | --- |
-| 매칭 전 잡음 억제 | Gaussian smoothing | `stereo.py` |
-| 좌/우 영상 대응점 찾기 | cross-correlation(정규화 NCC), 이웃 연산(box filter) | `stereo.py` |
-| 빠른 대응점 탐색 | image sampling, Gaussian pyramid(coarse-to-fine), image warping(remap) | `stereo.py` |
-| depth 잡음 제거 | median filter | `stereo.py` |
-| depth → 3D 점 → 지도 | 투영 변환(카메라 행렬), 좌표 변환 | `mapping.py` |
-| 끊긴 벽 직선 복원 | Canny edge detector, Hough transform | `mapping.py` |
-| 장애물 팽창 | 이웃 연산(dilation) | `mapping.py` |
-| 로봇 위치 추정 (예정) | SIFT, RANSAC, 변환 추정 | `vo.py` |
+| Noise suppression before matching | Gaussian smoothing | `stereo.py` |
+| Left/right correspondence | Cross-correlation (normalized NCC), neighborhood operations (box filter) | `stereo.py` |
+| Fast correspondence search | Image sampling, Gaussian pyramid (coarse-to-fine), image warping (remap) | `stereo.py` |
+| Depth denoising | Median filter | `stereo.py` |
+| Depth → 3D points → map | Projective transform (camera matrix), coordinate transforms | `mapping.py` |
+| Recovering broken wall lines | Canny edge detector, Hough transform | `mapping.py` |
+| Obstacle inflation | Neighborhood operations (dilation) | `mapping.py` |
+| Robot pose estimation (planned) | SIFT, RANSAC, transform estimation | `vo.py` |
 
-## 구조
+## Project Structure
 
-| 파일 | 역할 | 담당 |
+| File | Role | Owner |
 | --- | --- | --- |
-| `run_navigation.py` | 공용 실행 파일: 미로 생성 → 주행 루프 → 평가 → 영상·지표 저장 | 공통 |
-| `stereonav/config.py` | 모든 설정값과 설명 | 공통 |
-| `stereonav/maze.py` | 미로 생성 (월드 생성·평가에만 사용) | 공통 |
-| `stereonav/world.py` | PyBullet 월드, Husky 로봇, 스테레오 카메라, 벽 스타일 전환, 바퀴 제어 | 공통 |
-| `stereonav/stereo.py` | 스테레오 Depth 계산 (single / Gaussian pyramid) | A |
-| `stereonav/mapping.py` | 점유 지도 (장애물·빈 공간 표, Canny + Hough 벽 보정, 계획용 격자) | B |
-| `stereonav/planner.py` | A* 경로 계획 | B |
-| `stereonav/vo.py` | Visual odometry (구현 예정) | C |
-| `stereonav/evaluation.py` | 평가 지표 (depth 오차, 획득률, 벽 획득률, 지도 IoU) | 공통 |
-| `stereonav/visualization.py` | 결과 영상 프레임 합성 | 공통 |
-| `experiments/depth_check.py` | 한 프레임에서 single/pyramid × 무늬/단색 벽 depth 비교 | A |
-| `experiments/batch_eval.py` | 여러 미로를 영상 없이 돌려 지표를 CSV로 모으기 | B |
+| `run_navigation.py` | Main entry point: maze generation → driving loop → evaluation → save video & metrics | Shared |
+| `stereonav/config.py` | All settings with descriptions | Shared |
+| `stereonav/maze.py` | Maze generation (used only for world building and evaluation) | Shared |
+| `stereonav/world.py` | PyBullet world, Husky robot, stereo cameras, wall style switching, wheel control | Shared |
+| `stereonav/stereo.py` | Stereo depth computation (single / Gaussian pyramid) | A |
+| `stereonav/mapping.py` | Occupancy map (obstacle/free counts, Canny + Hough wall refinement, planning grid) | B |
+| `stereonav/planner.py` | A* path planning | B |
+| `stereonav/vo.py` | Visual odometry (planned) | C |
+| `stereonav/evaluation.py` | Evaluation metrics (depth error, valid ratio, wall valid ratio, map IoU) | Shared |
+| `stereonav/visualization.py` | Result video frame composition | Shared |
+| `experiments/depth_check.py` | Compare single/pyramid × textured/plain walls on one frame | A |
+| `experiments/batch_eval.py` | Run multiple mazes without video and collect metrics into CSV | B |
 
-## 실행
+## Setup (Windows, Anaconda) — first time only
 
-```bash
+### 1. Open Anaconda Prompt
+
+Search for **"Anaconda Prompt"** in the Start menu and open it. Use this prompt rather than a regular
+PowerShell window so that `conda` commands work out of the box.
+
+### 2. Create the project environment
+
+Run these one at a time:
+
+```bat
+cd path\to\stereonav_project
+conda create -n stereonav --override-channels -c conda-forge python=3.11 pybullet -y
+conda activate stereonav
 pip install -r requirements.txt
-
-# 주행 1회 (영상 + 지표 저장 → outputs/)
-python run_navigation.py --seed 1
-python run_navigation.py --seed 1 --stereo-mode single     # 전체 탐색 매칭 (느림)
-python run_navigation.py --seed 1 --wall-style plain       # 단색 벽
-python run_navigation.py --seed 1 --no-wall-refine         # Hough 벽 보정 끄기
-python run_navigation.py --seed 3 --no-video               # 지표만 (빠름)
-
-# 실험
-python -m experiments.depth_check --seed 1                 # depth 점검 표 + depth_check.png
-python -m experiments.batch_eval --seeds 1 2 3 7           # 여러 미로 → batch_*.csv
+python -c "import pybullet, cv2, imageio; print('ok')"
 ```
 
-나머지 설정은 `stereonav/config.py`의 기본값을 바꿔서 실행
+- `--override-channels -c conda-forge` tells conda to download only from conda-forge instead of the default
+  Anaconda channel. The Windows build of pybullet is on conda-forge, so this is required.
+- When the prompt prefix changes from `(base)` to `(stereonav)`, the environment is active.
+- If the last line prints `ok`, the setup succeeded.
+
+### 3. Quick driving test
+
+In the same prompt:
+
+```bat
+python run_navigation.py --seed 1 --no-video --max-sim-sec 60
+```
+
+### 4. Connect VS Code
+
+Press `Ctrl + Shift + P` → **Python: Select Interpreter** → choose **stereonav (conda)**.
+If it is not in the list, restart VS Code and it will appear.
+
+## Running (every time)
+
+1. Open **Anaconda Prompt** and activate the environment first. Check that the prompt starts with `(stereonav)`.
+
+   ```bat
+   conda activate stereonav
+   cd path\to\stereonav_project
+   ```
+
+2. In VS Code, make sure the interpreter is set to **stereonav** (`Ctrl + Shift + P` → **Python: Select Interpreter**).
+
+3. Run:
+
+   ```bash
+   # Single run (saves video + metrics to outputs/)
+   python run_navigation.py --seed 1
+   python run_navigation.py --seed 1 --stereo-mode single     # full-search matching (slow)
+   python run_navigation.py --seed 1 --wall-style plain       # plain (textureless) walls
+   python run_navigation.py --seed 1 --no-wall-refine         # disable Hough wall refinement
+   python run_navigation.py --seed 3 --no-video               # metrics only (fast)
+   python run_navigation.py --seed 1 --max-sim-sec 60         # limit simulated driving time
+
+   # Experiments
+   python -m experiments.depth_check --seed 1                 # depth check table + depth_check.png
+   python -m experiments.batch_eval --seeds 1 2 3 7           # multiple mazes → batch_*.csv
+   ```
+
+Other settings can be changed via the defaults in `stereonav/config.py`.
 
 ### Google Colab
 
@@ -69,19 +117,19 @@ mp4 = open("outputs/stereo_nav_seed1_noise_pyramid.mp4", "rb").read()
 HTML('<video width=900 controls loop><source src="data:video/mp4;base64,%s" type="video/mp4"></video>' % b64encode(mp4).decode())
 ```
 
-## 출력
+## Outputs
 
-- `outputs/metrics_seed<N>_<벽>_<매칭>.json`: 주행 1회 지표
-- `outputs/stereo_nav_seed<N>_<벽>_<매칭>.mp4`: 결과 영상
-  - 왼쪽: 실제 월드(보기용), 노란 선은 현재 계획 경로, 빨간 선은 실제 궤적
-  - 가운데: 로봇이 스테레오로 만든 지도 (회색 미관찰, 흰색 관찰, 검정 감지된 벽, 분홍 팽창 영역)
-  - 오른쪽: 왼쪽 카메라 / 직접 계산한 depth (검정은 못 구한 픽셀) / 정답 depth (평가 전용)
+- `outputs/metrics_seed<N>_<wall>_<matching>.json`: metrics for one run
+- `outputs/stereo_nav_seed<N>_<wall>_<matching>.mp4`: result video
+  - Left: actual world (for viewing only); yellow line is the current planned path, red line is the actual trajectory
+  - Middle: map built by the robot from stereo (gray = unobserved, white = observed free, black = detected wall, pink = inflated area)
+  - Right: left camera / computed depth (black = no depth) / ground-truth depth (evaluation only)
 
-| 지표 | 의미 |
+| Metric | Meaning |
 | --- | --- |
-| `reached` / `sim_time_s` / `collisions` | 도착 여부 / 시뮬레이션 시간 [s] / 벽 충돌 횟수 |
-| `no_path` | A*가 경로를 못 찾은 재계획 횟수 |
-| `depth_rel_err_median` | 주행 중 depth 상대오차 중앙값 |
-| `depth_valid_ratio` / `wall_valid_ratio` | 0.2~2m 픽셀의 depth 획득률 / 벽 픽셀만의 획득률 |
-| `map_iou_raw` / `map_iou_refined` | 정답 벽 대비 지도 IoU (Hough 보정 전 / 후) |
-| `stereo_s_per_frame` | 프레임당 depth 계산 시간 |
+| `reached` / `sim_time_s` / `collisions` | Goal reached / simulated time [s] / number of wall collisions |
+| `no_path` | Number of replans where A* found no path |
+| `depth_rel_err_median` | Median relative depth error during driving |
+| `depth_valid_ratio` / `wall_valid_ratio` | Depth valid ratio for pixels at 0.2–2 m / for wall pixels only |
+| `map_iou_raw` / `map_iou_refined` | Map IoU against ground-truth walls (before / after Hough refinement) |
+| `stereo_s_per_frame` | Depth computation time per frame |
