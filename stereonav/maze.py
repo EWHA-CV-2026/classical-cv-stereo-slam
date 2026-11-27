@@ -1,4 +1,4 @@
-"""미로 생성. 로봇은 이 정보를 모름 — 월드 생성과 평가에만 사용"""
+"""Maze generation. The robot does not know this — used only for building the world and for evaluation"""
 from collections import deque
 
 import numpy as np
@@ -8,7 +8,7 @@ OPP = {'N': 'S', 'S': 'N', 'E': 'W', 'W': 'E'}
 
 
 def make_maze(w, h, seed):
-    """DFS로 미로 생성. walls[x][y] = 그 칸에 남아 있는 벽 방향 집합"""
+    """Generate a maze with DFS. walls[x][y] = set of wall directions remaining in that cell"""
     rng = np.random.default_rng(seed)
     walls = [[{'N', 'S', 'E', 'W'} for _ in range(h)] for _ in range(w)]
     visited = np.zeros((w, h), bool); stack = [(0, 0)]; visited[0, 0] = True
@@ -25,7 +25,7 @@ def make_maze(w, h, seed):
 
 
 def farthest_cell(walls, start):
-    """출발 칸에서 미로 경로상 가장 먼 칸 = 목적지"""
+    """The cell farthest from the start along maze paths = the goal"""
     dist = {start: 0}; q = deque([start])
     while q:
         c = q.popleft()
@@ -37,7 +37,7 @@ def farthest_cell(walls, start):
 
 
 def wall_segments(walls, w, h, cell):
-    """벽을 겹치지 않는 선분 목록 (x0, y0, x1, y1)으로 변환"""
+    """Convert walls into a list of non-overlapping segments (x0, y0, x1, y1)"""
     segs = []
     for x in range(w):
         for y in range(h):

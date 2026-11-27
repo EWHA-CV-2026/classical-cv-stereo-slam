@@ -1,10 +1,10 @@
-"""공용 실행 파일: 직접 만든 스테레오 Depth 카메라로 미로 자율주행 (LiDAR 없음)
+"""Main entry point: maze navigation with our own stereo depth camera (no LiDAR)
 
-로봇은 미로 지도를 모르고 목적지 좌표만 앎
-perceive_dt마다 스테레오 렌더링 → depth 계산 → 지도 갱신 → A* 재계획, 그 사이에는 경로 추종
-정답 depth·정답 벽은 평가용으로만 사용
+The robot does not know the maze map; it only knows the goal coordinates.
+Every perceive_dt: render stereo → compute depth → update map → replan with A*; follow the path in between.
+Ground-truth depth and ground-truth walls are used for evaluation only.
 
-예시
+Examples
     python run_navigation.py --seed 1
     python run_navigation.py --seed 3 --no-video --max-sim-sec 120
     python run_navigation.py --seed 1 --no-wall-refine --wall-style plain
@@ -29,7 +29,7 @@ from stereonav.world import SimWorld
 
 
 def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
-    # ---- 미로와 월드 ----
+    # ---- Maze and world ----
     walls = make_maze(cfg.maze_w, cfg.maze_h, cfg.seed)
     start, goal = (0, 0), farthest_cell(walls, (0, 0))
     goal_xy = cell_center(goal, cfg.cell)
@@ -54,11 +54,11 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
     reached = False
 
     while step / 240 < cfg.max_sim_sec:
-        pos, yaw, _ = world.robot_pose()                      # 정답 위치 (VO 구현 후 교체 예정)
+        pos, yaw, _ = world.robot_pose()                      # ground-truth pose (to be replaced once VO is implemented)
         if np.linalg.norm(goal_xy - pos[:2]) < cfg.goal_tol:
             reached = True; break
 
-        # ---- 인식·재계획 ----
+        # ---- Perception & replanning ----
         if step % perceive_every == 0:
             world.set_wheels(0, 0)
             L, R, gt, cam, seg = world.render_stereo()
@@ -75,7 +75,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
             path_cells = astar(blocked, cost, omap.to_cell(pos[:2]), omap.to_cell(goal_xy)); replans += 1
             if path_cells is None:
                 no_path += 1
-                path_world = None                              # 경로를 못 찾으면 이전 경로를 버림
+                path_world = None                              # discard the previous path if no path is found
             else:
                 path_world = [omap.to_world(c) for c in path_cells]
             trail.append(pos[:2].copy())
@@ -83,9 +83,9 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
                 frames.append(vis.compose(step / 240, trail, path_world, occ, blocked, path_cells,
                                           pos[:2], L, est, valid, gt))
 
-        # ---- 경로 추종 ----
+        # ---- Path following ----
         if step < recover_until:
-            world.set_wheels(-0.2, 0)                          # 복구 동작: 후진
+            world.set_wheels(-0.2, 0)                          # recovery behavior: back up
         elif path_world:
             dists = [np.linalg.norm(w - pos[:2]) for w in path_world]
             i0 = int(np.argmin(dists))
@@ -95,7 +95,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
             world.set_wheels(cfg.v_max * max(0.0, np.cos(err_yaw)) ** 6,
                              np.clip(3.0 * err_yaw, -cfg.w_max, cfg.w_max))
         else:
-            world.set_wheels(0, 0.8)                           # 경로가 없으면 제자리 회전하며 다시 관찰
+            world.set_wheels(0, 0.8)                           # no path: rotate in place and observe again
         world.step(); step += 1
 
         touching = world.touching_wall()
@@ -108,7 +108,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
 
     world.set_wheels(0, 0)
 
-    # ---- 평가 ----
+    # ---- Evaluation ----
     gt_walls = gt_wall_grid(omap, segments, cfg.wall_t)
     raw_occ = omap.raw_occupancy()
     ref_occ = omap.refined_occupancy() if cfg.use_wall_refine else raw_occ
@@ -143,7 +143,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
         print("스테레오 계산 평균 %.2fs/프레임 | 전체 계산 시간 %.0fs" % (metrics["stereo_s_per_frame"], metrics["wall_time_s"]))
         print("경로 없음 횟수: %d / 재계획 %d회 | 목적지 칸이 막혔나: %s" % (no_path, replans, metrics["goal_blocked"]))
 
-    # ---- 저장 ----
+    # ---- Save ----
     os.makedirs(out_dir, exist_ok=True)
     tag = "seed%d_%s_%s" % (cfg.seed, cfg.wall_style, cfg.stereo_mode)
     with open(os.path.join(out_dir, "metrics_%s.json" % tag), "w") as f:

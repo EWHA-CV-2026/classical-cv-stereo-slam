@@ -1,4 +1,4 @@
-"""결과 영상 프레임 합성: 실제 월드(위에서 본 모습) | 로봇이 만든 지도 | 카메라·depth"""
+"""Result video frame composition: actual world (top view) | map built by the robot | camera & depth"""
 import cv2
 import numpy as np
 import pybullet as p
@@ -16,7 +16,7 @@ def colorize(d, valid=None, dmax=3.0):
     d8 = (np.clip(d / dmax, 0, 1) * 255).astype(np.uint8)
     col = cv2.cvtColor(cv2.applyColorMap(255 - d8, cv2.COLORMAP_TURBO), cv2.COLOR_BGR2RGB)
     if valid is not None:
-        col[~valid] = 0                                       # 검정: depth를 못 구한 픽셀
+        col[~valid] = 0                                       # black: pixels without depth
     return col
 
 
@@ -38,23 +38,23 @@ class Visualizer:
         rgb = np.ascontiguousarray(np.reshape(img[2], (TOP, TOP, 4))[:, :, :3], dtype=np.uint8)
         if path_world is not None and len(path_world) > 1:
             cv2.polylines(rgb, [np.array([self.world_to_top(w) for w in path_world], np.int32)],
-                          False, (255, 190, 0), 1, cv2.LINE_AA)          # 노랑: 현재 계획 경로
+                          False, (255, 190, 0), 1, cv2.LINE_AA)          # yellow: current planned path
         if len(trail) > 1:
             cv2.polylines(rgb, [np.array([self.world_to_top(t) for t in trail], np.int32)],
-                          False, (220, 30, 30), 2, cv2.LINE_AA)          # 빨강: 실제 궤적
+                          False, (220, 30, 30), 2, cv2.LINE_AA)          # red: actual trajectory
         return rgb
 
     def map_view(self, occ, blocked, path_cells, robot_xy):
         om = self.omap
-        img = np.full((om.gn_y, om.gn_x, 3), 120, np.uint8)  # 회색: 아직 못 본 곳
-        img[om.seen] = (235, 235, 235)                       # 흰색: 본 곳
-        img[blocked] = (250, 200, 200)                       # 분홍: 팽창 영역
-        img[occ] = (20, 20, 20)                              # 검정: 스테레오로 감지한 장애물
+        img = np.full((om.gn_y, om.gn_x, 3), 120, np.uint8)  # gray: not yet observed
+        img[om.seen] = (235, 235, 235)                       # white: observed
+        img[blocked] = (250, 200, 200)                       # pink: inflated area
+        img[occ] = (20, 20, 20)                              # black: obstacles detected by stereo
         if path_cells:
             for r, c in path_cells: img[r, c] = (255, 170, 0)
         r, c = om.to_cell(robot_xy); cv2.circle(img, (c, r), 3, (220, 30, 30), -1)
         gr, gc = om.to_cell(self.goal_xy); cv2.circle(img, (gc, gr), 4, (20, 160, 40), -1)
-        img = cv2.flip(img, 0)                               # y축 위쪽이 +y가 되도록
+        img = cv2.flip(img, 0)                               # flip so that up is +y
         return cv2.resize(img, (TOP, TOP), interpolation=cv2.INTER_NEAREST)
 
     def compose(self, t, trail, path_world, occ, blocked, path_cells, robot_xy, left_img, est, valid, gt):

@@ -1,14 +1,14 @@
-"""Depth 점검: 단일 해상도 vs pyramid, 무늬 벽 vs 단색 벽 (팀원 A, 11/26)
+"""Depth check: single resolution vs pyramid, textured walls vs plain walls (team member A, 11/26)
 
-출발 위치 한 프레임에서 네 조건을 비교. 정답 depth와 segmentation은 평가에만 사용
+Compares four conditions on one frame at the start position. Ground-truth depth and segmentation are used for evaluation only
 
-출력 표의 열
-- 상대오차: |추정 depth − 정답| / 정답의 중앙값
-- depth 획득률: 0.2~2m 안 픽셀 중 depth를 구한 비율
-- 벽 획득률: 그중 벽 픽셀만 본 비율 (segmentation으로 벽만 골라냄)
-출력 그림(depth_check.png): 행 = 조건, 열 = 왼쪽 카메라 / 우리 depth(검정 = 못 구한 픽셀) / 정답 depth
+Columns of the output table
+- relative error: median of |estimated depth − ground truth| / ground truth
+- depth valid ratio: fraction of pixels within 0.2~2 m that got a depth
+- wall valid ratio: the same ratio over wall pixels only (walls selected via segmentation)
+Output figure (depth_check.png): rows = conditions, columns = left camera / our depth (black = invalid pixels) / ground-truth depth
 
-실행: python -m experiments.depth_check --seed 1
+Run: python -m experiments.depth_check --seed 1
 """
 import argparse
 import os
