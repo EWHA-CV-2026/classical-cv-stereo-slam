@@ -1,4 +1,4 @@
-"""PyBullet 월드: 바닥, 미로 벽, Husky 로봇, 스테레오 카메라 렌더링, 바퀴 제어"""
+"""PyBullet world: floor, maze walls, Husky robot, stereo camera rendering, wheel control"""
 import os
 import tempfile
 
@@ -16,12 +16,12 @@ class SimWorld:
         self.segments = segments
         if p.isConnected():
             p.disconnect()
-        p.connect(p.DIRECT)                                   # 코랩은 GUI가 없으므로 DIRECT 모드
+        p.connect(p.DIRECT)                                   # DIRECT mode since Colab has no GUI
         p.setAdditionalSearchPath(pybullet_data.getDataPath())
         p.setGravity(0, 0, -9.81); p.setTimeStep(1 / 240)
         p.loadURDF("plane.urdf")
 
-        # 벽 텍스처: 무작위 무늬
+        # Wall texture: random pattern
         tex_dir = os.path.join(tempfile.gettempdir(), "stereonav_tex")
         os.makedirs(tex_dir, exist_ok=True)
         rng = np.random.default_rng(0)
@@ -36,7 +36,7 @@ class SimWorld:
             if y0 == y1: self._add_wall((x0 + x1) / 2, y0, abs(x1 - x0) + cfg.wall_t, cfg.wall_t)
             else:        self._add_wall(x0, (y0 + y1) / 2, cfg.wall_t, abs(y1 - y0) + cfg.wall_t)
 
-        # 목적지 표시 (충돌 없음)
+        # Goal marker (no collision)
         gvis = p.createVisualShape(p.GEOM_CYLINDER, radius=0.25 * cfg.cell, length=0.01, rgbaColor=[0.1, 0.8, 0.2, 1])
         p.createMultiBody(0, -1, gvis, basePosition=[goal_xy[0], goal_xy[1], 0.006])
 
@@ -63,16 +63,16 @@ class SimWorld:
     PLAIN_RGBA = [0.75, 0.72, 0.65, 1]
 
     def set_wall_style(self, style):
-        """벽 겉모습만 바꾸기 (월드를 다시 만들 필요 없음). 패시브/액티브 2×2 실험에도 재사용"""
+        """Change only the wall appearance (no need to rebuild the world). Also reused for the passive/active 2×2 experiment"""
         for b in self.wall_ids:
             if style == "noise":
                 p.changeVisualShape(b, -1, textureUniqueId=self.noise_tex, rgbaColor=[1, 1, 1, 1])
             else:
                 p.changeVisualShape(b, -1, textureUniqueId=-1, rgbaColor=self.PLAIN_RGBA)
 
-    # ---- 로봇 상태 ----
+    # ---- Robot state ----
     def robot_pose(self):
-        """시뮬레이션 정답 위치 (VO 구현 전까지 위치 추정 대신 사용)"""
+        """Ground-truth pose from the simulation (used in place of pose estimation until VO is implemented)"""
         pos, orn = p.getBasePositionAndOrientation(self.husky)
         return np.array(pos), p.getEulerFromQuaternion(orn)[2], np.array(p.getMatrixFromQuaternion(orn)).reshape(3, 3)
 
@@ -82,28 +82,28 @@ class SimWorld:
         center = pos + 0.30 * self.cfg.robot_scale * fwd + 0.45 * self.cfg.robot_scale * up
         return center, fwd, left, up
 
-    # ---- 스테레오 카메라 ----
+    # ---- Stereo camera ----
     def render_stereo(self):
-        """두 카메라는 평행 배치(정렬된 스테레오): 왼쪽 (u, v) 점이 오른쪽 (u − d, v)에 나타남
-        반환: 왼쪽 RGB, 오른쪽 RGB, 왼쪽 정답 depth(평가 전용), 왼쪽 카메라 (위치, 앞, 왼쪽, 위),
-              왼쪽 segmentation(픽셀별 물체 id, 평가 전용)"""
+        """The two cameras are parallel (rectified stereo): a left point (u, v) appears at (u − d, v) on the right
+        Returns: left RGB, right RGB, left ground-truth depth (evaluation only), left camera (position, forward, left, up),
+                 left segmentation (per-pixel object id, evaluation only)"""
         cfg = self.cfg
         center, fwd, left, up = self.camera_frame()
         out = []
-        for s in (+0.5, -0.5):                                # 왼쪽, 오른쪽
+        for s in (+0.5, -0.5):                                # left, right
             c = center + s * cfg.baseline * left
             img = p.getCameraImage(cfg.cam_w, cfg.cam_h, p.computeViewMatrix(c, c + fwd, up), self.cam_proj,
                                    renderer=p.ER_TINY_RENDERER)
             rgb = np.ascontiguousarray(np.reshape(img[2], (cfg.cam_h, cfg.cam_w, 4))[:, :, :3], dtype=np.uint8)
             zbuf = np.reshape(img[3], (cfg.cam_h, cfg.cam_w))
             depth = cfg.cam_far * cfg.cam_near / (cfg.cam_far - (cfg.cam_far - cfg.cam_near) * zbuf)
-            seg = np.reshape(img[4], (cfg.cam_h, cfg.cam_w))   # 픽셀별 물체 id (평가 전용)
+            seg = np.reshape(img[4], (cfg.cam_h, cfg.cam_w))   # per-pixel object id (evaluation only)
             out.append((rgb, depth, seg))
         return out[0][0], out[1][0], out[0][1], (center + 0.5 * cfg.baseline * left, fwd, left, up), out[0][2]
 
-    # ---- 구동 ----
+    # ---- Drive ----
     def set_wheels(self, v, w):
-        """차동 구동: (전진 속도 v, 회전 속도 w) → 좌/우 바퀴 각속도"""
+        """Differential drive: (forward speed v, turning speed w) → left/right wheel angular velocities"""
         wl = (v - w * self.track / 2) / self.wheel_r
         wr = (v + w * self.track / 2) / self.wheel_r
         for j in self.LEFT_WHEELS:

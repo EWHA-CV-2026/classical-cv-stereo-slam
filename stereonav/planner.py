@@ -1,4 +1,4 @@
-"""A* 경로 계획 (8방향, 칸별 비용 반영)"""
+"""A* path planning (8-connected, with per-cell cost)"""
 import heapq
 
 import numpy as np
@@ -8,7 +8,7 @@ MOVES = [(1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, -1, 1),
 
 
 def astar(blocked, cost, start, goal):
-    """반환: 칸 목록 [(row, col), ...] 또는 경로가 없으면 None"""
+    """Returns: list of cells [(row, col), ...], or None if there is no path"""
     H, W = blocked.shape
     hfun = lambda a: np.hypot(a[0] - goal[0], a[1] - goal[1])
     g = {start: 0.0}; prev = {start: None}; pq = [(hfun(start), start)]

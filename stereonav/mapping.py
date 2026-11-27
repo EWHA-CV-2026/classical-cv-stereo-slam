@@ -1,8 +1,8 @@
-"""점유 지도: depth → 3D 점 → 장애물/빈 공간 표, Canny + Hough 벽 직선 보정, 계획용 격자
+"""Occupancy map: depth → 3D points → obstacle/free-space votes, Canny + Hough wall line refinement, planning grid
 
-- 높이 8~45cm 점만 장애물 후보, 한 프레임에서 한 칸에 점이 충분히 모일 때만 장애물 표 1개
-- 카메라에서 측정점까지 광선이 지나간 칸은 빈 공간 → 장애물 표 감소 (잘못 찍힌 잡음 제거)
-- 아직 보지 못한 곳은 비어 있다고 낙관적으로 가정
+- Only points at heights 8~45 cm are obstacle candidates; a cell gets one obstacle vote only when enough points land in it within one frame
+- Cells crossed by the ray from the camera to a measured point are free space → obstacle votes decrease (removes spurious noise)
+- Areas not yet observed are optimistically assumed to be free
 """
 import cv2
 import numpy as np
@@ -18,14 +18,14 @@ class OccupancyMap:
         self.hits = np.zeros((self.gn_y, self.gn_x), np.int32)    # [row=y, col=x]
         self.seen = np.zeros((self.gn_y, self.gn_x), bool)
 
-        # 로봇이 아는 정보: 주행 영역의 바깥 경계와 목적지 좌표뿐. 내부 벽 배치는 모름
+        # What the robot knows: only the outer boundary of the driving area and the goal coordinates. It does not know the interior walls
         ys, xs = np.mgrid[0:self.gn_y, 0:self.gn_x]
         wx, wy = self.gx0 + (xs + 0.5) * r, self.gy0 + (ys + 0.5) * r
         h = cfg.wall_t / 2
         self.inside = (wx > h) & (wx < cfg.maze_w * cfg.cell - h) & (wy > h) & (wy < cfg.maze_h * cfg.cell - h)
         self.infl_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(cfg.inflate / r) + 1,) * 2)
 
-    # ---- 좌표 변환 ----
+    # ---- Coordinate transforms ----
     def to_cell(self, xy):
         r = self.cfg.grid_res
         return int((xy[1] - self.gy0) / r), int((xy[0] - self.gx0) / r)
@@ -41,7 +41,7 @@ class OccupancyMap:
         return rows[ok], cols[ok]
 
     def depth_to_points(self, depth, valid, cam):
-        """핀홀 카메라 역투영: depth 픽셀 → 월드 3D 점"""
+        """Pinhole camera back-projection: depth pixels → world 3D points"""
         cfg = self.cfg
         origin, fwd, left, up = cam
         v, u = np.nonzero(valid & (depth < cfg.max_range))
@@ -50,12 +50,12 @@ class OccupancyMap:
         y_down = (v - cfg.cy) * z / cfg.focal
         return origin + np.outer(z, fwd) - np.outer(x_right, left) - np.outer(y_down, up)
 
-    # ---- 지도 갱신 ----
+    # ---- Map update ----
     def update(self, pts, cam):
         cfg = self.cfg
         origin, fwd, _, _ = cam
-        oc = self.to_cell(origin[:2])                          # 카메라가 있는 칸
-        # 1) 장애물 표
+        oc = self.to_cell(origin[:2])                          # cell containing the camera
+        # 1) Obstacle votes
         obst = pts[(pts[:, 2] > 0.08) & (pts[:, 2] < 0.45)]
         obst_mask = np.zeros((self.gn_y, self.gn_x), np.uint8)
         if len(obst):
@@ -64,19 +64,19 @@ class OccupancyMap:
             np.add.at(frame_cnt, (r, c), 1)
             self.hits[frame_cnt >= cfg.pts_per_cell] += 1
             obst_mask[r, c] = 1
-        # 2) 빈 공간 표: 카메라에서 각 측정점(바닥 점 + 장애물 점)까지 광선이 지나간 칸은 비어 있음
+        # 2) Free-space votes: cells crossed by the ray from the camera to each measured point (floor + obstacle points) are free
         ends = pts[pts[:, 2] < 0.45]
         if len(ends):
             er, ec = self._cells_of(ends)
-            cells = np.unique(np.stack([er, ec], 1), axis=0)   # 같은 칸으로 가는 광선은 하나만
+            cells = np.unique(np.stack([er, ec], 1), axis=0)   # only one ray per destination cell
             free = np.zeros((self.gn_y, self.gn_x), np.uint8)
             for rr_, cc_ in cells:
                 cv2.line(free, (oc[1], oc[0]), (int(cc_), int(rr_)), 1, 1)
-            protect = cv2.dilate(obst_mask, np.ones((3, 3), np.uint8)) > 0   # 이번에 장애물이 찍힌 칸과 그 옆은 보호
+            protect = cv2.dilate(obst_mask, np.ones((3, 3), np.uint8)) > 0   # protect cells hit by obstacles this frame and their neighbors
             clear = (free > 0) & ~protect
             self.hits[clear] = np.maximum(self.hits[clear] - 1, 0)
         np.minimum(self.hits, cfg.hit_max, out=self.hits)
-        # 3) 시야 표시 (시각화·평가용): 카메라 앞쪽 부채꼴
+        # 3) Mark the field of view (for visualization/evaluation): a fan in front of the camera
         yaw = np.arctan2(fwd[1], fwd[0]); hfov = np.arctan(cfg.cam_w / 2 / cfg.focal)
         poly = [self.to_cell(origin[:2])[::-1]] + [
             self.to_cell(origin[:2] + cfg.max_range * np.array([np.cos(a), np.sin(a)]))[::-1]
@@ -87,9 +87,9 @@ class OccupancyMap:
     def raw_occupancy(self):
         return self.hits >= self.cfg.hit_thresh
 
-    # ---- 벽 직선 보정 ----
+    # ---- Wall line refinement ----
     def refine_walls(self, occ):
-        """점유 지도를 이미지로 보고 Canny + Hough로 끊긴 벽을 직선으로 복원. 반환: 벽 마스크, 선분 목록"""
+        """Treat the occupancy map as an image and restore broken walls as lines with Canny + Hough. Returns: wall mask, list of segments"""
         cfg, r = self.cfg, self.cfg.grid_res
         img = cv2.GaussianBlur((occ * 255).astype(np.uint8), (5, 5), 0)
         edges = cv2.Canny(img, 50, 150)
@@ -101,7 +101,7 @@ class OccupancyMap:
         if lines is not None:
             for x1, y1, x2, y2 in lines.reshape(-1, 4):
                 ang = np.degrees(np.arctan2(y2 - y1, x2 - x1)) % 180
-                if min(ang, abs(ang - 90), 180 - ang) > cfg.angle_tol:   # 미로 벽은 수평·수직
+                if min(ang, abs(ang - 90), 180 - ang) > cfg.angle_tol:   # maze walls are horizontal/vertical
                     continue
                 cv2.line(walls, (int(x1), int(y1)), (int(x2), int(y2)), 255,
                          thickness=int(cfg.wall_t / r) + 1)
@@ -115,19 +115,19 @@ class OccupancyMap:
             occ = occ | lines
         return occ
 
-    # ---- 계획용 격자 ----
+    # ---- Planning grid ----
     def planning_grid(self, robot_xy, goal_xy):
-        """반환: 장애물 (bool), 로봇 중심이 못 가는 칸 (bool), 칸별 이동 비용"""
+        """Returns: obstacles (bool), cells the robot center cannot enter (bool), per-cell travel cost"""
         cfg = self.cfg
         occ = self.refined_occupancy().astype(np.uint8)
-        occ_plan = occ | (~self.inside).astype(np.uint8)      # 바깥 경계도 알고 있는 벽으로 취급
+        occ_plan = occ | (~self.inside).astype(np.uint8)      # treat the outer boundary as a known wall too
         blocked = cv2.dilate(occ_plan, self.infl_k) > 0
-        r, c = self.to_cell(robot_xy)                          # 로봇 바로 주변은 막히지 않은 것으로 처리
+        r, c = self.to_cell(robot_xy)                          # treat the area right around the robot as unblocked
         rr = int(0.12 / cfg.grid_res)
         blocked[max(r - rr, 0):r + rr + 1, max(c - rr, 0):c + rr + 1] = False
-        gr, gc = self.to_cell(goal_xy)                         # 목적지 주변도 막히지 않은 것으로 처리
+        gr, gc = self.to_cell(goal_xy)                         # treat the area around the goal as unblocked too
         gg = int(cfg.inflate / cfg.grid_res)
         blocked[max(gr - gg, 0):gr + gg + 1, max(gc - gg, 0):gc + gg + 1] = False
         dist = cv2.distanceTransform((1 - occ_plan).astype(np.uint8), cv2.DIST_L2, 5) * cfg.grid_res
-        cost = 1.0 + 6.0 * np.clip(cfg.clearance - dist, 0, None) / cfg.clearance   # 벽에 가까울수록 비쌈
+        cost = 1.0 + 6.0 * np.clip(cfg.clearance - dist, 0, None) / cfg.clearance   # closer to a wall = more expensive
         return occ > 0, blocked, cost
