@@ -15,6 +15,8 @@ while driving. Ground-truth depth and ground-truth walls are used for evaluation
 | Left/right correspondence | Cross-correlation (normalized NCC), neighborhood operations (box filter) | `stereo.py` |
 | Fast correspondence search | Image sampling, Gaussian pyramid (coarse-to-fine), image warping (remap) | `stereo.py` |
 | Depth denoising | Median filter | `stereo.py` |
+| Active stereo: projected pattern for textureless walls | Point operations (intensity addition, 1/z² falloff), image warping (remap) | `projector.py` |
+| Pattern design | Fourier transform (power spectrum, band-pass filtering, autocorrelation via Wiener–Khinchin) | `projector.py`, `experiments/pattern_design.py` |
 | Depth → 3D points → map | Projective transform (camera matrix), coordinate transforms | `mapping.py` |
 | Recovering broken wall lines | Canny edge detector, Hough transform | `mapping.py` |
 | Obstacle inflation | Neighborhood operations (dilation) | `mapping.py` |
@@ -29,12 +31,14 @@ while driving. Ground-truth depth and ground-truth walls are used for evaluation
 | `stereonav/maze.py` | Maze generation (used only for world building and evaluation) | Shared |
 | `stereonav/world.py` | PyBullet world, Husky robot, stereo cameras, wall style switching, wheel control | Shared |
 | `stereonav/stereo.py` | Stereo depth computation (single / Gaussian pyramid) | A |
+| `stereonav/projector.py` | Pattern projector (active stereo) and candidate patterns incl. Fourier-designed band-pass | A |
 | `stereonav/mapping.py` | Occupancy map (obstacle/free counts, Canny + Hough wall refinement, planning grid) | B |
 | `stereonav/planner.py` | A* path planning | B |
 | `stereonav/vo.py` | Visual odometry (planned) | C |
 | `stereonav/evaluation.py` | Evaluation metrics (depth error, valid ratio, wall valid ratio, map IoU) | Shared |
 | `stereonav/visualization.py` | Result video frame composition | Shared |
 | `experiments/depth_check.py` | Compare single/pyramid × textured/plain walls on one frame | A |
+| `experiments/pattern_design.py` | Fourier analysis of candidate patterns + depth over 100 viewpoints (passive vs projected) | A |
 | `experiments/batch_eval.py` | Run multiple mazes without video and collect metrics into CSV | B |
 
 ## Setup (Windows, Anaconda) — first time only
@@ -95,10 +99,13 @@ If it is not in the list, restart VS Code and it will appear.
    python run_navigation.py --seed 1 --no-wall-refine         # disable Hough wall refinement
    python run_navigation.py --seed 3 --no-video               # metrics only (fast)
    python run_navigation.py --seed 1 --max-sim-sec 60         # limit simulated driving time
+   python run_navigation.py --seed 1 --wall-style plain --projector                  # active stereo (band-pass pattern)
+   python run_navigation.py --seed 1 --wall-style plain --projector --pattern dots   # other patterns: dots/noise/stripes/hstripes
 
    # Experiments
    python -m experiments.depth_check --seed 1                 # depth check table + depth_check.png
    python -m experiments.batch_eval --seeds 1 2 3 7           # multiple mazes → batch_*.csv
+   python -m experiments.pattern_design --seed 1 --walls plain noise   # pattern spectra + depth table → pattern_*.png/csv
    ```
 
 Other settings can be changed via the defaults in `stereonav/config.py`.

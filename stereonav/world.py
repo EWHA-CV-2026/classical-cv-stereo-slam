@@ -7,6 +7,8 @@ import numpy as np
 import pybullet as p
 import pybullet_data
 
+from stereonav.projector import Projector
+
 
 class SimWorld:
     LEFT_WHEELS, RIGHT_WHEELS = [2, 4], [3, 5]
@@ -46,6 +48,7 @@ class SimWorld:
             p.stepSimulation()
 
         self.cam_proj = p.computeProjectionMatrixFOV(cfg.cam_fov, cfg.cam_w / cfg.cam_h, cfg.cam_near, cfg.cam_far)
+        self.projector = Projector(cfg)                        # used only when cfg.projector is True
         self.wheel_r = 0.165 * cfg.robot_scale
         self.track = 0.55 * cfg.robot_scale
 
@@ -98,6 +101,8 @@ class SimWorld:
             zbuf = np.reshape(img[3], (cfg.cam_h, cfg.cam_w))
             depth = cfg.cam_far * cfg.cam_near / (cfg.cam_far - (cfg.cam_far - cfg.cam_near) * zbuf)
             seg = np.reshape(img[4], (cfg.cam_h, cfg.cam_w))   # per-pixel object id (evaluation only)
+            if cfg.projector:                                  # active stereo: add the projected pattern (light physics only;
+                rgb = self.projector.apply(rgb, depth, +1 if s > 0 else -1)   # the GT depth is not given to the matcher)
             out.append((rgb, depth, seg))
         return out[0][0], out[1][0], out[0][1], (center + 0.5 * cfg.baseline * left, fwd, left, up), out[0][2]
 
