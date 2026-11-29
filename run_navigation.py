@@ -117,6 +117,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
         "seed": cfg.seed,
         "wall_style": cfg.wall_style,
         "stereo_mode": cfg.stereo_mode,
+        "projector": cfg.proj_pattern if cfg.projector else None,
         "reached": bool(reached),
         "sim_time_s": round(step / 240, 1),
         "collisions": collisions,
@@ -146,6 +147,8 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
     # ---- Save ----
     os.makedirs(out_dir, exist_ok=True)
     tag = "seed%d_%s_%s" % (cfg.seed, cfg.wall_style, cfg.stereo_mode)
+    if cfg.projector:
+        tag += "_proj-%s" % cfg.proj_pattern
     with open(os.path.join(out_dir, "metrics_%s.json" % tag), "w") as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
     if record and frames:
@@ -166,6 +169,9 @@ def parse_args():
     ap.add_argument("--stereo-mode", choices=["single", "pyramid"], default=Config.stereo_mode,
                     help="depth 계산 방식: 전체 탐색(single) / Gaussian pyramid(pyramid)")
     ap.add_argument("--no-wall-refine", action="store_true", help="Canny + Hough 벽 보정 끄기 (ablation)")
+    ap.add_argument("--projector", action="store_true", help="무늬 투사(액티브 스테레오) 켜기")
+    ap.add_argument("--pattern", choices=["bandpass", "dots", "noise", "stripes", "hstripes"],
+                    default=Config.proj_pattern, help="투사 무늬 종류 (--projector와 함께 사용)")
     ap.add_argument("--no-video", action="store_true", help="영상 프레임을 만들지 않음 (빠름, 실험용)")
     ap.add_argument("--out-dir", default="outputs")
     ap.add_argument("--fps", type=int, default=8)
@@ -175,5 +181,6 @@ def parse_args():
 if __name__ == "__main__":
     a = parse_args()
     cfg = Config(seed=a.seed, max_sim_sec=a.max_sim_sec, wall_style=a.wall_style,
-                 stereo_mode=a.stereo_mode, use_wall_refine=not a.no_wall_refine)
+                 stereo_mode=a.stereo_mode, use_wall_refine=not a.no_wall_refine,
+                 projector=a.projector, proj_pattern=a.pattern)
     run(cfg, record=not a.no_video, out_dir=a.out_dir, fps=a.fps)

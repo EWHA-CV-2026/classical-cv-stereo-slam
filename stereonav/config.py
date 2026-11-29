@@ -50,6 +50,18 @@ class Config:
     smooth_sigma: float = 0.0
     noise_std: float = 0.0
 
+    # ---- Pattern projector / active stereo (team member A, 11/29) — see stereonav/projector.py ----
+    # projector        False: passive stereo (original) / True: add a projected pattern to both camera images
+    # proj_pattern     "bandpass" (Fourier-designed) / "dots" / "noise" / "stripes" / "hstripes"
+    # proj_gain        brightness added by a fully lit pattern pixel at proj_ref_dist [intensity, 0~255]
+    # proj_ref_dist    closer than this the pattern does not get brighter; farther it falls off as 1/z² [m]
+    # proj_dot_density fraction of projector pixels that are dots for the "dots" pattern
+    projector: bool = False
+    proj_pattern: str = "bandpass"
+    proj_gain: float = 80.0
+    proj_ref_dist: float = 1.0
+    proj_dot_density: float = 0.15
+
     # ---- Map ----
     grid_res: float = 0.05       # size of one map cell [m]
     map_margin: float = 0.5      # margin outside the maze [m]
