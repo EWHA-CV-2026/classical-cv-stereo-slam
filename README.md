@@ -78,9 +78,37 @@ python run_navigation.py --seed 1 --no-video --max-sim-sec 60
 Press `Ctrl + Shift + P` → **Python: Select Interpreter** → choose **stereonav (conda)**.
 If it is not in the list, restart VS Code and it will appear.
 
+### 5. Enable conda in the VS Code terminal (PowerShell)
+
+The VS Code terminal on Windows is PowerShell, which does not know `conda` by default.
+Without this step, `python` may point to a different Python installation that has none of the packages.
+
+1. In **Anaconda Prompt**, run:
+
+   ```bat
+   conda init powershell
+   ```
+
+2. In the **VS Code terminal**, allow PowerShell to run the conda startup script (press `Y` if asked):
+
+   ```powershell
+   Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+   ```
+
+3. Quit VS Code completely and reopen it.
+
+4. Open a new terminal. It should start with `(base)`. Activate the environment and check which Python is used:
+
+   ```powershell
+   conda activate stereonav
+   python -c "import sys; print(sys.executable)"
+   ```
+
+   The output should end with `anaconda3\envs\stereonav\python.exe`.
+
 ## Running (every time)
 
-1. Open **Anaconda Prompt** and activate the environment first. Check that the prompt starts with `(stereonav)`.
+1. Activate the environment first, in either **Anaconda Prompt** or the **VS Code terminal**. Check that the prompt starts with `(stereonav)`.
 
    ```bat
    conda activate stereonav
