@@ -1,7 +1,35 @@
-"""Visual odometry (SIFT + RANSAC)
+"""Visual odometry — team member C
 
-Left RGB + stereo depth → robot pose (x, y, yaw). GT pose is never used here.
-Coordinates: camera X=right, Y=down, Z=forward / robot base +X forward, +Y left, +Z up
+Input : consecutive LEFT RGB frames + our stereo depth (StereoMatcher.compute_depth) + valid mask
+Method: SIFT matching → depth → 3D points in the robot base frame → project onto the ground plane (x, y)
+        → 2D rigid transform (rotation + translation) with RANSAC
+        → refine (tx, ty, yaw) by minimizing the reprojection error in pixels → accumulate over keyframes
+Output: estimated robot pose (x, y, yaw) in the world frame
+
+Course techniques: SIFT detector/descriptor, determining unknown transformations (2D rigid, SVD), RANSAC
+
+Reprojection refinement (refine=True)
+    Stereo depth error grows along the viewing ray (Δz ∝ z²), so the metric 3D–3D residual used by RANSAC is
+    dominated by depth noise, while SIFT keypoint positions are precise to a pixel or better. After RANSAC the
+    motion is refined on the inliers by minimizing the symmetric reprojection error
+    (reference 3D points → current image, current 3D points → reference image) with Gauss–Newton + Huber weights.
+Keyframes (keyframes=True)
+    The reference frame is kept while the motion since it is small and the overlap is good, so per-frame noise is
+    not accumulated while the robot moves slowly or stands still.
+Offline evaluation (seeds 0–9, 0.25 s interval): see experiments/vo_eval.py
+
+GT pose is never used inside this module. GT is used only by experiments/ for the initial pose and evaluation.
+
+Coordinate conventions
+- camera optical frame (OpenCV): X = right, Y = down, Z = forward
+- robot base frame: +X forward, +Y left, +Z up (same as world.py)
+
+How to use in the driving loop (planned for 11/28~29)
+    vo = PlanarStereoVO(cfg, initial_pose=(x0, y0, yaw0), base_z=z0)
+    ...
+    est, valid = matcher.compute_depth(L, R)
+    (x, y, yaw), q = vo.update(L, est, valid, time_s=step / 240)
+    cam = vo.camera_frame()        # same format as the 4th return value of world.render_stereo()
 """
 import math
 
@@ -94,9 +122,10 @@ def ransac_rigid_2d(src, dst, threshold_m=0.04, iterations=300, min_inliers=12,
     return R, t, mask
 
 
-def backproject_to_base_xy(uv, depth, valid, K, T_base_cam, min_depth, max_depth):
-    """Pixel (u, v) + depth → camera XYZ → base XYZ → keep only (x, y)
-    Wall features are also projected straight down onto the ground plane (no ray–ground intersection)"""
+def backproject_to_base(uv, depth, valid, K, T_base_cam, min_depth, max_depth):
+    """Pixel (u, v) + depth → camera XYZ → base XYZ (x, y, z), and a validity mask
+    RANSAC uses only (x, y): wall features are projected straight down onto the ground plane
+    (no ray–ground intersection). The full XYZ is used by the reprojection refinement."""
     u, v = np.rint(uv).astype(int).T
     H, W = depth.shape
     ok = (u >= 0) & (u < W) & (v >= 0) & (v < H)
@@ -106,24 +135,38 @@ def backproject_to_base_xy(uv, depth, valid, K, T_base_cam, min_depth, max_depth
     ok[ok] = valid[v[ok], u[ok]]
     cam = np.column_stack(((uv[:, 0] - K[0, 2]) * z / K[0, 0], (uv[:, 1] - K[1, 2]) * z / K[1, 1], z))
     base = cam @ T_base_cam[:3, :3].T + T_base_cam[:3, 3]
-    return base[:, :2], ok
+    return base, ok
+
+
+def _rot_z(yaw):
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
 
 
 # ---------- Visual odometry ----------
 class PlanarStereoVO:
-    """SIFT + stereo depth + RANSAC SE(2)
+    """SIFT + stereo depth + RANSAC SE(2) + reprojection refinement
 
-    The last successfully tracked frame is the reference. After max_lost_frames failures in a row the reference is
-    replaced by the current frame while the pose is held (no relocalization, so the error remains)
+    The reference is the last keyframe. A tracked frame becomes the new keyframe when the motion since the
+    keyframe exceeds kf_step_m / kf_yaw_deg or the overlap gets weak (inliers < kf_min_inliers or inlier ratio
+    < kf_min_inlier_ratio); with keyframes=False every tracked frame becomes the reference (original behavior).
+    After max_lost_frames failures in a row the reference is replaced by the current frame while the pose is held
+    (no relocalization, so the error remains)
     """
 
     def __init__(self, cfg, initial_pose, base_z=0.0, *, ratio=0.75, threshold_m=0.04, iterations=300,
                  min_inliers=12, min_inlier_ratio=0.35, nfeatures=1600, min_depth=None, max_depth=None,
                  max_lost_frames=6, max_step_m=0.50, max_step_yaw_deg=55.0,
                  max_speed_mps=None, max_yaw_rate_deg_s=None, motion_margin_m=0.015, yaw_margin_deg=3.0,
+                 refine=True, refine_iters=10, huber_px=1.0,
+                 keyframes=True, kf_step_m=0.12, kf_yaw_deg=8.0, kf_min_inliers=40, kf_min_inlier_ratio=0.5,
                  seed=0):
         self.K = camera_intrinsics(cfg)
         self.T_base_cam = left_camera_extrinsic(cfg)
+        self.T_cam_base = np.linalg.inv(self.T_base_cam)
+        self.refine, self.refine_iters, self.huber_px = refine, refine_iters, huber_px
+        self.keyframes, self.kf_step_m, self.kf_yaw_deg = keyframes, kf_step_m, kf_yaw_deg
+        self.kf_min_inliers, self.kf_min_inlier_ratio = kf_min_inliers, kf_min_inlier_ratio
         self.min_depth = cfg.z_min if min_depth is None else float(min_depth)
         self.max_depth = cfg.max_range if max_depth is None else float(max_depth)
         self.ratio, self.threshold_m, self.iterations = ratio, threshold_m, iterations
@@ -145,6 +188,11 @@ class PlanarStereoVO:
     # ---- Pose outputs ----
     def get_pose(self):
         return planar_pose(self.T_world_base)
+
+    def set_pose(self, x, y, yaw):
+        """Overwrite the current estimate, e.g. with a motion prediction between VO updates
+        A tracked frame is still measured from the reference frame, so this only matters when tracking fails"""
+        self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
 
     def camera_frame(self):
         """(left camera position, forward, left, up): same format as world.render_stereo() → usable by mapping"""
@@ -182,6 +230,46 @@ class PlanarStereoVO:
         self.reference = dict(gray=gray, kp=kp, desc=desc, depth=depth, valid=valid,
                               time_s=time_s, T_world_base=self.T_world_base.copy())
 
+    # ---- Reprojection refinement ----
+    def _project(self, X_base):
+        """Base-frame 3D points → left image pixels (u, v)"""
+        c = X_base @ self.T_cam_base[:3, :3].T + self.T_cam_base[:3, 3]
+        z = np.maximum(c[:, 2], 1e-3)
+        return np.column_stack((self.K[0, 0] * c[:, 0] / z + self.K[0, 2],
+                                self.K[1, 1] * c[:, 1] / z + self.K[1, 2]))
+
+    def _reproj_residual(self, p, P, C, puv, cuv):
+        """Motion p = (tx, ty, yaw): X_cur = Rz(yaw) · X_ref + t
+        Residual [px] = [reference points → current image, current points → reference image]"""
+        R, t = _rot_z(p[2]), np.array([p[0], p[1], 0.0])
+        a = self._project(P @ R.T + t) - cuv
+        b = self._project((C - t) @ R) - puv
+        return np.concatenate([a.ravel(), b.ravel()])
+
+    def _refine_reprojection(self, P, C, puv, cuv, R2, t2):
+        """Gauss–Newton with Huber IRLS weights over (tx, ty, yaw), numeric Jacobian (3 parameters)
+        Starts from the RANSAC solution; returns the refined (R 2×2, t 2)"""
+        p = np.array([t2[0], t2[1], math.atan2(R2[1, 0], R2[0, 0])])
+        eps = 1e-4
+        for _ in range(self.refine_iters):
+            r = self._reproj_residual(p, P, C, puv, cuv)
+            J = np.empty((len(r), 3))
+            for k in range(3):
+                dp = np.zeros(3); dp[k] = eps
+                J[:, k] = (self._reproj_residual(p + dp, P, C, puv, cuv) - r) / eps
+            a = np.abs(r)
+            w = np.where(a <= self.huber_px, 1.0, self.huber_px / np.maximum(a, 1e-12))
+            JW = J * w[:, None]
+            try:
+                step = np.linalg.solve(JW.T @ J + 1e-9 * np.eye(3), -JW.T @ r)
+            except np.linalg.LinAlgError:
+                break
+            p += step
+            if np.abs(step).max() < 1e-6:
+                break
+        c, s = math.cos(p[2]), math.sin(p[2])
+        return np.array([[c, -s], [s, c]]), p[:2].copy()
+
     # ---- Main ----
     def update(self, left_rgb, depth, valid, time_s):
         """Returns: (x, y, yaw), q (quality diagnostics dict; q['ok'] is True if this frame was tracked)"""
@@ -192,10 +280,12 @@ class PlanarStereoVO:
         depth, valid = np.asarray(depth, np.float32), np.asarray(valid, bool)
         gray, kp, desc = self._features(left_rgb)
         q = dict(ok=False, status="initialized", features=len(kp), matches=0, usable_3d=0, inliers=0,
-                 inlier_ratio=0.0, residual_median_m=np.nan, step_m=0.0, step_yaw_deg=0.0, reference_dt_s=np.nan)
+                 inlier_ratio=0.0, residual_median_m=np.nan, step_m=0.0, step_yaw_deg=0.0, reference_dt_s=np.nan,
+                 new_keyframe=False)
         self.last_match = None
         if self.reference is None:
             self._set_reference(gray, kp, desc, depth, valid, time_s)
+            q["new_keyframe"] = True
             return self.get_pose(), q
 
         ref = self.reference
@@ -206,18 +296,21 @@ class PlanarStereoVO:
         if len(matches) >= self.min_inliers:
             puv = np.array([ref["kp"][m.queryIdx].pt for m in matches])
             cuv = np.array([kp[m.trainIdx].pt for m in matches])
-            p, pok = backproject_to_base_xy(puv, ref["depth"], ref["valid"], self.K, self.T_base_cam,
-                                            self.min_depth, self.max_depth)
-            c, cok = backproject_to_base_xy(cuv, depth, valid, self.K, self.T_base_cam,
-                                            self.min_depth, self.max_depth)
+            P, pok = backproject_to_base(puv, ref["depth"], ref["valid"], self.K, self.T_base_cam,
+                                         self.min_depth, self.max_depth)
+            C, cok = backproject_to_base(cuv, depth, valid, self.K, self.T_base_cam,
+                                         self.min_depth, self.max_depth)
             good = pok & cok                                   # needs depth in both frames
-            p, c = p[good], c[good]
+            P, C = P[good], C[good]
+            p, c = P[:, :2], C[:, :2]                          # ground-plane (x, y) for RANSAC
             q.update(usable_3d=len(p), status="few_depth_pairs")
             if len(p) >= self.min_inliers:
                 q["status"] = "ransac_failed"
                 fit = ransac_rigid_2d(p, c, self.threshold_m, self.iterations, self.min_inliers, rng=self.rng)
                 if fit is not None:
                     R, t, mask = fit
+                    if self.refine:                            # RANSAC inliers → pixel reprojection refinement
+                        R, t = self._refine_reprojection(P[mask], C[mask], puv[good][mask], cuv[good][mask], R, t)
                     res = np.linalg.norm(p @ R.T + t - c, axis=1)
                     q.update(inliers=int(mask.sum()), inlier_ratio=float(mask.mean()),
                              residual_median_m=float(np.median(res[mask])))
@@ -237,16 +330,20 @@ class PlanarStereoVO:
                         q["status"] = "implausible_motion"
                     else:
                         self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
-                        self._set_reference(gray, kp, desc, depth, valid, time_s)
+                        new_kf = (not self.keyframes or step > self.kf_step_m or dyaw > self.kf_yaw_deg
+                                  or mask.sum() < self.kf_min_inliers
+                                  or q["inlier_ratio"] < self.kf_min_inlier_ratio)
+                        if new_kf:                             # otherwise keep measuring from the same keyframe
+                            self._set_reference(gray, kp, desc, depth, valid, time_s)
                         self.lost_frames = 0
-                        q.update(ok=True, status="tracked")
+                        q.update(ok=True, status="tracked", new_keyframe=new_kf)
                         return self.get_pose(), q
 
         self.lost_frames += 1
         if self.lost_frames >= self.max_lost_frames:          # keep the pose, restart from the current frame
             self._set_reference(gray, kp, desc, depth, valid, time_s)
             self.lost_frames = 0
-            q["status"] = "reinitialized"
+            q.update(status="reinitialized", new_keyframe=True)
         return self.get_pose(), q
 
 
