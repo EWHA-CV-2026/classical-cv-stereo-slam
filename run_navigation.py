@@ -4,11 +4,18 @@ The robot does not know the maze map; it only knows the goal coordinates.
 Every perceive_dt: render stereo → compute depth → update map → replan with A*; follow the path in between.
 Ground-truth depth and ground-truth walls are used for evaluation only.
 
+Robot pose source (--pose)
+    gt     : ground-truth pose from the simulation (default, same as before)
+    shadow : drive with the GT pose, run VO alongside and only record its error
+    vo     : drive with the VO pose (map, A* start, and control all use it). GT is used for evaluation only
+    In shadow/vo the pose between VO updates (and while VO fails) is predicted from the commanded speeds (v, w)
+
 Examples
     python run_navigation.py --seed 1
     python run_navigation.py --seed 3 --no-video --max-sim-sec 120
     python run_navigation.py --seed 1 --no-wall-refine --wall-style plain
     python run_navigation.py --seed 1 --stereo-mode single
+    python run_navigation.py --seed 1 --pose vo
 """
 import argparse
 import json
@@ -25,10 +32,24 @@ from stereonav.maze import cell_center, farthest_cell, make_maze, wall_segments
 from stereonav.planner import astar
 from stereonav.stereo import StereoMatcher
 from stereonav.visualization import Visualizer
+from stereonav.vo import PlanarStereoVO, left_camera_extrinsic, pose_matrix, wrap_angle
 from stereonav.world import SimWorld
 
+POSE_SOURCES = ("gt", "shadow", "vo")
+# Skid-steer Husky turns only ~20–46% of the commanded yaw rate (wheels slip); used only for the prediction between VO updates
+YAW_RATE_SCALE = 0.4
 
-def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
+
+def camera_from_pose(x, y, yaw, z, T_base_cam):
+    """Left camera (position, forward, left, up) from a planar robot pose — same format as render_stereo()"""
+    T = pose_matrix(x, y, yaw, z) @ T_base_cam
+    right, down, forward = T[:3, 0], T[:3, 1], T[:3, 2]
+    return T[:3, 3].copy(), forward.copy(), -right, -down
+
+
+def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="gt"):
+    if pose_source not in POSE_SOURCES:
+        raise ValueError("pose_source must be one of %s" % (POSE_SOURCES,))
     # ---- Maze and world ----
     walls = make_maze(cfg.maze_w, cfg.maze_h, cfg.seed)
     start, goal = (0, 0), farthest_cell(walls, (0, 0))
@@ -36,8 +57,8 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
     segments = wall_segments(walls, cfg.maze_w, cfg.maze_h, cfg.cell)
     world = SimWorld(cfg, segments, cell_center(start, cfg.cell), goal_xy)
     if verbose:
-        print("\nseed %d | 출발 칸 %s → 목적지 칸 %s | 벽 %d개 (%s) | 매칭 %s"
-              % (cfg.seed, start, goal, len(world.wall_ids), cfg.wall_style, cfg.stereo_mode))
+        print("\nseed %d | 출발 칸 %s → 목적지 칸 %s | 벽 %d개 (%s) | 매칭 %s | 위치 %s"
+              % (cfg.seed, start, goal, len(world.wall_ids), cfg.wall_style, cfg.stereo_mode, pose_source))
         print("초점거리 f = %.1f px, f·B = %.2f px·m, 최소 측정 거리 %.2f m"
               % (cfg.focal, cfg.focal * cfg.baseline, cfg.z_min))
 
@@ -45,32 +66,70 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
     omap = OccupancyMap(cfg)
     vis = Visualizer(cfg, omap, goal_xy) if record else None
 
+    # ---- Visual odometry (shadow / vo) ----
+    # Only the start pose is taken from the simulation (the robot knows where it starts)
+    vo, est = None, None
+    if pose_source != "gt":
+        p0, yaw0, _ = world.robot_pose()
+        vo = PlanarStereoVO(cfg, (p0[0], p0[1], yaw0), base_z=p0[2])
+        est = np.array([p0[0], p0[1], yaw0])                   # estimated pose: VO + command prediction
+        base_z, T_base_cam = p0[2], left_camera_extrinsic(cfg)
+    vo_ok, pose_errs, yaw_errs, vo_trace = [], [], [], []
+    v_cmd, w_cmd = 0.0, 0.0
+
     frames, trail, depth_errs, valid_ratios, wall_valid_ratios = [], [], [], [], []
     path_world, path_cells = None, None
     collision_steps, collisions, step, replans, no_path = 0, 0, 0, 0, 0
     recover_until, was_touching = -1, False
     perceive_every = int(cfg.perceive_dt * 240)
-    t0 = time.time(); stereo_time = 0.0
+    t0 = time.time(); stereo_time = 0.0; vo_time = 0.0
     reached = False
 
+    def set_wheels(v, w):
+        nonlocal v_cmd, w_cmd
+        v_cmd, w_cmd = v, w
+        world.set_wheels(v, w)
+
     while step / 240 < cfg.max_sim_sec:
-        pos, yaw, _ = world.robot_pose()                      # ground-truth pose (to be replaced once VO is implemented)
-        if np.linalg.norm(goal_xy - pos[:2]) < cfg.goal_tol:
-            reached = True; break
+        gt_pos, gt_yaw, _ = world.robot_pose()                 # ground truth: control only in gt/shadow, evaluation always
+        if pose_source == "vo":
+            pos, yaw = np.array([est[0], est[1], base_z]), est[2]
+        else:
+            pos, yaw = gt_pos, gt_yaw
+        if np.linalg.norm(goal_xy - pos[:2]) < cfg.goal_tol:  # the robot stops when it believes it has arrived
+            break
 
         # ---- Perception & replanning ----
         if step % perceive_every == 0:
-            world.set_wheels(0, 0)
+            set_wheels(0, 0)
             L, R, gt, cam, seg = world.render_stereo()
-            ts = time.time(); est, valid = matcher.compute_depth(L, R); stereo_time += time.time() - ts
-            err, ratio = depth_error(est, valid, gt, cfg.z_min, cfg.max_range)
+            ts = time.time(); est_depth, valid = matcher.compute_depth(L, R); stereo_time += time.time() - ts
+            if vo is not None:
+                ts = time.time()
+                vo.set_pose(*est)                              # hand the prediction to VO (kept if tracking fails)
+                vo_pose, q = vo.update(L, est_depth, valid, time_s=step / 240)
+                vo_time += time.time() - ts
+                est[:] = vo_pose                               # tracked: measured from the reference frame
+                if q["status"] != "initialized":
+                    vo_ok.append(q["ok"])
+                pose_errs.append(float(np.hypot(est[0] - gt_pos[0], est[1] - gt_pos[1])))
+                yaw_errs.append(abs(np.degrees(wrap_angle(est[2] - gt_yaw))))
+                vo_trace.append(dict(time_s=step / 240, gt_x=gt_pos[0], gt_y=gt_pos[1], gt_yaw=gt_yaw,
+                                     est_x=est[0], est_y=est[1], est_yaw=est[2], pos_err_m=pose_errs[-1],
+                                     yaw_err_deg=yaw_errs[-1],
+                                     **{k: q[k] for k in ("status", "matches", "usable_3d", "inliers",
+                                                          "inlier_ratio", "step_m", "step_yaw_deg")}))
+                if pose_source == "vo":
+                    cam = camera_from_pose(est[0], est[1], est[2], base_z, T_base_cam)
+                    pos, yaw = np.array([est[0], est[1], base_z]), est[2]
+            err, ratio = depth_error(est_depth, valid, gt, cfg.z_min, cfg.max_range)
             if err is not None:
                 depth_errs.append(err)
             valid_ratios.append(ratio)
             wr = wall_valid_ratio(valid, gt, seg, world.wall_ids, cfg.z_min, cfg.max_range)
             if wr is not None:
                 wall_valid_ratios.append(wr)
-            omap.update(omap.depth_to_points(est, valid, cam), cam)
+            omap.update(omap.depth_to_points(est_depth, valid, cam), cam)
             occ, blocked, cost = omap.planning_grid(pos[:2], goal_xy)
             path_cells = astar(blocked, cost, omap.to_cell(pos[:2]), omap.to_cell(goal_xy)); replans += 1
             if path_cells is None:
@@ -81,22 +140,26 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
             trail.append(pos[:2].copy())
             if record:
                 frames.append(vis.compose(step / 240, trail, path_world, occ, blocked, path_cells,
-                                          pos[:2], L, est, valid, gt))
+                                          pos[:2], L, est_depth, valid, gt))
 
         # ---- Path following ----
         if step < recover_until:
-            world.set_wheels(-0.2, 0)                          # recovery behavior: back up
+            set_wheels(-0.2, 0)                                # recovery behavior: back up
         elif path_world:
             dists = [np.linalg.norm(w - pos[:2]) for w in path_world]
             i0 = int(np.argmin(dists))
             tgt = next((w for w in path_world[i0:] if np.linalg.norm(w - pos[:2]) > cfg.lookahead), path_world[-1])
             d = tgt - pos[:2]
             err_yaw = (np.arctan2(d[1], d[0]) - yaw + np.pi) % (2 * np.pi) - np.pi
-            world.set_wheels(cfg.v_max * max(0.0, np.cos(err_yaw)) ** 6,
-                             np.clip(3.0 * err_yaw, -cfg.w_max, cfg.w_max))
+            set_wheels(cfg.v_max * max(0.0, np.cos(err_yaw)) ** 6,
+                       np.clip(3.0 * err_yaw, -cfg.w_max, cfg.w_max))
         else:
-            world.set_wheels(0, 0.8)                           # no path: rotate in place and observe again
+            set_wheels(0, 0.8)                                 # no path: rotate in place and observe again
         world.step(); step += 1
+        if est is not None:                                  # predict the pose until the next VO update
+            est[0] += v_cmd * np.cos(est[2]) / 240
+            est[1] += v_cmd * np.sin(est[2]) / 240
+            est[2] = wrap_angle(est[2] + YAW_RATE_SCALE * w_cmd / 240)
 
         touching = world.touching_wall()
         if touching:
@@ -107,16 +170,19 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
         was_touching = touching
 
     world.set_wheels(0, 0)
+    gt_final = world.robot_pose()[0][:2]
+    reached = bool(np.linalg.norm(goal_xy - gt_final) < cfg.goal_tol)   # success is judged by the actual position
 
     # ---- Evaluation ----
     gt_walls = gt_wall_grid(omap, segments, cfg.wall_t)
     raw_occ = omap.raw_occupancy()
     ref_occ = omap.refined_occupancy() if cfg.use_wall_refine else raw_occ
-    _, blocked, _ = omap.planning_grid(world.robot_pose()[0][:2], goal_xy)
+    _, blocked, _ = omap.planning_grid(gt_final, goal_xy)
     metrics = {
         "seed": cfg.seed,
         "wall_style": cfg.wall_style,
         "stereo_mode": cfg.stereo_mode,
+        "pose_source": pose_source,
         "reached": bool(reached),
         "sim_time_s": round(step / 240, 1),
         "collisions": collisions,
@@ -132,6 +198,15 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
         "stereo_s_per_frame": stereo_time / max(replans, 1),
         "wall_time_s": round(time.time() - t0, 1),
     }
+    if vo is not None:
+        metrics.update({
+            "vo_tracking_rate": float(np.mean(vo_ok)) if vo_ok else None,
+            "vo_pos_err_rmse_m": float(np.sqrt(np.mean(np.square(pose_errs)))),
+            "vo_pos_err_final_m": float(np.hypot(est[0] - gt_final[0], est[1] - gt_final[1])),
+            "vo_pos_err_max_m": float(np.max(pose_errs)),
+            "vo_yaw_err_mean_deg": float(np.mean(yaw_errs)),
+            "vo_s_per_frame": vo_time / max(replans, 1),
+        })
     if verbose:
         print("지도 IoU | 보정 전 %.3f | 보정 후 %.3f" % (metrics["map_iou_raw"], metrics["map_iou_refined"]))
         print("목적지 도착: %s | 주행 시간(시뮬레이션) %.1fs | 벽 충돌 %d회 (접촉 시간 합계 %.1fs)"
@@ -142,12 +217,22 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True):
             print("벽 픽셀 depth 획득률 %.0f%% (벽이 2m 안에 보인 프레임 기준)" % (100 * metrics["wall_valid_ratio"]))
         print("스테레오 계산 평균 %.2fs/프레임 | 전체 계산 시간 %.0fs" % (metrics["stereo_s_per_frame"], metrics["wall_time_s"]))
         print("경로 없음 횟수: %d / 재계획 %d회 | 목적지 칸이 막혔나: %s" % (no_path, replans, metrics["goal_blocked"]))
+        if vo is not None:
+            print("VO 위치 오차 | RMSE %.2fm | 최종 %.2fm | 최대 %.2fm | 평균 yaw 오차 %.1f° | tracking %.0f%% | %.2fs/프레임"
+                  % (metrics["vo_pos_err_rmse_m"], metrics["vo_pos_err_final_m"], metrics["vo_pos_err_max_m"],
+                     metrics["vo_yaw_err_mean_deg"], 100 * (metrics["vo_tracking_rate"] or 0), metrics["vo_s_per_frame"]))
 
     # ---- Save ----
     os.makedirs(out_dir, exist_ok=True)
     tag = "seed%d_%s_%s" % (cfg.seed, cfg.wall_style, cfg.stereo_mode)
+    if pose_source != "gt":
+        tag += "_" + pose_source                               # gt keeps the previous file names
     with open(os.path.join(out_dir, "metrics_%s.json" % tag), "w") as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
+    if vo_trace:                                               # per-perception VO log (shadow / vo)
+        import csv
+        with open(os.path.join(out_dir, "vo_trace_%s.csv" % tag), "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(vo_trace[0])); w.writeheader(); w.writerows(vo_trace)
     if record and frames:
         frames += [frames[-1]] * 8
         video = os.path.join(out_dir, "stereo_nav_%s.mp4" % tag)
@@ -165,6 +250,8 @@ def parse_args():
     ap.add_argument("--wall-style", choices=["noise", "plain"], default=Config.wall_style)
     ap.add_argument("--stereo-mode", choices=["single", "pyramid"], default=Config.stereo_mode,
                     help="depth 계산 방식: 전체 탐색(single) / Gaussian pyramid(pyramid)")
+    ap.add_argument("--pose", choices=POSE_SOURCES, default="gt",
+                    help="로봇 위치: 정답(gt) / 정답으로 주행 + VO 기록(shadow) / VO로 주행(vo)")
     ap.add_argument("--no-wall-refine", action="store_true", help="Canny + Hough 벽 보정 끄기 (ablation)")
     ap.add_argument("--no-video", action="store_true", help="영상 프레임을 만들지 않음 (빠름, 실험용)")
     ap.add_argument("--out-dir", default="outputs")
@@ -176,4 +263,4 @@ if __name__ == "__main__":
     a = parse_args()
     cfg = Config(seed=a.seed, max_sim_sec=a.max_sim_sec, wall_style=a.wall_style,
                  stereo_mode=a.stereo_mode, use_wall_refine=not a.no_wall_refine)
-    run(cfg, record=not a.no_video, out_dir=a.out_dir, fps=a.fps)
+    run(cfg, record=not a.no_video, out_dir=a.out_dir, fps=a.fps, pose_source=a.pose)
