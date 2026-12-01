@@ -40,6 +40,8 @@ while driving. Ground-truth depth and ground-truth walls are used for evaluation
 | `experiments/depth_check.py` | Compare single/pyramid × textured/plain walls on one frame | A |
 | `experiments/pattern_design.py` | Fourier analysis of candidate patterns + depth over 100 viewpoints (passive vs projected) | A |
 | `experiments/depth_vs_distance.py` | Depth error vs distance compared with the stereo error theory Δz ≈ z²/(f·B)·Δd (passive vs projected) | A |
+| `experiments/depth_filter_ablation.py` | Turn the stereo filters off one at a time: holes, wrong depths, fake obstacle points, driving | A |
+| `experiments/d435i_compare.py` | Compare our simulated stereo camera with the RealSense D435i spec (uses depth_vs_distance.csv) | A |
 | `experiments/batch_eval.py` | Run multiple mazes without video and collect metrics into CSV | B |
 
 ## Setup (Windows, Anaconda) — first time only
@@ -136,6 +138,8 @@ Without this step, `python` may point to a different Python installation that ha
    python -m experiments.batch_eval --seeds 1 2 3 7           # multiple mazes → batch_*.csv
    python -m experiments.pattern_design --seed 1 --walls plain noise   # pattern spectra + depth table → pattern_*.png/csv
    python -m experiments.depth_vs_distance --seeds 1 2 3 --views 60    # error vs distance vs theory → depth_vs_distance.png/csv
+   python -m experiments.depth_filter_ablation --seeds 1 2 3 --views 60 --drive-seeds 1 2   # filter ablation → depth_filter_ablation*.png/csv
+   python -m experiments.d435i_compare                         # D435i spec comparison (run depth_vs_distance first)
    ```
 
 Other settings can be changed via the defaults in `stereonav/config.py`.
