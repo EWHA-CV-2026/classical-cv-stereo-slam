@@ -39,6 +39,7 @@ while driving. Ground-truth depth and ground-truth walls are used for evaluation
 | `stereonav/visualization.py` | Result video frame composition | Shared |
 | `experiments/depth_check.py` | Compare single/pyramid × textured/plain walls on one frame | A |
 | `experiments/pattern_design.py` | Fourier analysis of candidate patterns + depth over 100 viewpoints (passive vs projected) | A |
+| `experiments/depth_vs_distance.py` | Depth error vs distance compared with the stereo error theory Δz ≈ z²/(f·B)·Δd (passive vs projected) | A |
 | `experiments/batch_eval.py` | Run multiple mazes without video and collect metrics into CSV | B |
 
 ## Setup (Windows, Anaconda) — first time only
@@ -134,6 +135,7 @@ Without this step, `python` may point to a different Python installation that ha
    python -m experiments.depth_check --seed 1                 # depth check table + depth_check.png
    python -m experiments.batch_eval --seeds 1 2 3 7           # multiple mazes → batch_*.csv
    python -m experiments.pattern_design --seed 1 --walls plain noise   # pattern spectra + depth table → pattern_*.png/csv
+   python -m experiments.depth_vs_distance --seeds 1 2 3 --views 60    # error vs distance vs theory → depth_vs_distance.png/csv
    ```
 
 Other settings can be changed via the defaults in `stereonav/config.py`.
