@@ -133,6 +133,7 @@ Without this step, `python` may point to a different Python installation that ha
    # Experiments
    python -m experiments.depth_check --seed 1                 # depth check table + depth_check.png
    python -m experiments.batch_eval --seeds 1 2 3 7           # multiple mazes → batch_*.csv
+   python -m experiments.batch_eval --seeds 1 2 3 7 --wall-style plain --projector   # same, with pattern projection → batch_*_proj-bandpass.csv
    python -m experiments.pattern_design --seed 1 --walls plain noise   # pattern spectra + depth table → pattern_*.png/csv
    ```
 
