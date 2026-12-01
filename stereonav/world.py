@@ -86,13 +86,18 @@ class SimWorld:
         return center, fwd, left, up
 
     # ---- Stereo camera ----
-    def render_stereo(self):
+    def render_stereo(self, raw=False):
         """The two cameras are parallel (rectified stereo): a left point (u, v) appears at (u − d, v) on the right
         Returns: left RGB, right RGB, left ground-truth depth (evaluation only), left camera (position, forward, left, up),
-                 left segmentation (per-pixel object id, evaluation only)"""
+                 left segmentation (per-pixel object id, evaluation only)
+        raw=True also returns, as a 6th value, the left RGB *without* the projected pattern.
+            The projected pattern moves with the robot, so feature-based VO must not see it. A real D435i works the same
+            way: its projector is infrared, so the RGB camera sees a clean image. Without the projector this image is
+            identical to the left RGB. Same rendering, no extra cost."""
         cfg = self.cfg
         center, fwd, left, up = self.camera_frame()
         out = []
+        left_raw = None
         for s in (+0.5, -0.5):                                # left, right
             c = center + s * cfg.baseline * left
             img = p.getCameraImage(cfg.cam_w, cfg.cam_h, p.computeViewMatrix(c, c + fwd, up), self.cam_proj,
@@ -101,10 +106,13 @@ class SimWorld:
             zbuf = np.reshape(img[3], (cfg.cam_h, cfg.cam_w))
             depth = cfg.cam_far * cfg.cam_near / (cfg.cam_far - (cfg.cam_far - cfg.cam_near) * zbuf)
             seg = np.reshape(img[4], (cfg.cam_h, cfg.cam_w))   # per-pixel object id (evaluation only)
+            if s > 0:
+                left_raw = rgb                                 # before the pattern is added (apply returns a new array)
             if cfg.projector:                                  # active stereo: add the projected pattern (light physics only;
                 rgb = self.projector.apply(rgb, depth, +1 if s > 0 else -1)   # the GT depth is not given to the matcher)
             out.append((rgb, depth, seg))
-        return out[0][0], out[1][0], out[0][1], (center + 0.5 * cfg.baseline * left, fwd, left, up), out[0][2]
+        res = (out[0][0], out[1][0], out[0][1], (center + 0.5 * cfg.baseline * left, fwd, left, up), out[0][2])
+        return res + (left_raw,) if raw else res
 
     # ---- Drive ----
     def set_wheels(self, v, w):
