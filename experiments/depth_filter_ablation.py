@@ -185,37 +185,26 @@ def plot(res, drive_rows, path):
     plt.rcParams.update({"font.size": 9, "axes.edgecolor": "#bdbdbd", "axes.labelcolor": TEXT2,
                          "xtick.color": TEXT2, "ytick.color": TEXT2, "axes.spines.top": False,
                          "axes.spines.right": False})
+    """Kept deliberately light on text: short titles, no per-bar numbers (they are in the CSV / console table)"""
     has_drive = bool(drive_rows)
-    fig = plt.figure(figsize=(15, 10.5 if has_drive else 6.2))
-    gs = fig.add_gridspec(2 if has_drive else 1, 3, height_ratios=[1.25, 1] if has_drive else [1])
+    names = [v[1].split("\n")[0] for v in VARIANTS]          # first line of each label only
+    fig = plt.figure(figsize=(14, 9.5 if has_drive else 5.5))
+    gs = fig.add_gridspec(2 if has_drive else 1, 3, height_ratios=[1.3, 1] if has_drive else [1])
     axes = [fig.add_subplot(gs[0, i]) for i in range(3)]
     y = np.arange(len(VARIANTS))
     h = 0.26
-
-    def header(ax, title, how):
-        ax.set_title(title, loc="left", fontsize=11, fontweight="bold", pad=34)
-        ax.text(0, 1.02, how, transform=ax.transAxes, fontsize=8.5, color=TEXT2, va="bottom")
-
-    panels = [("coverage", 100, "① Holes: how much of the wall gets a depth",
-               "Share of wall pixels (up to %.0f m) with a depth.\nHigher = fewer holes in the walls.", "[%]", "%.0f"),
-              ("wrong", 100, "② Wrong depths that slip through",
-               "Share of wall depths more than 10% off.\nLower = more trustworthy depth.", "[%]", "%.1f"),
-              ("fake_per_frame", 1, "③ Fake obstacle points per frame",
-               "Points that land where there is no wall (floor included)\n"
-               "→ would draw fake walls in the map. Lower = better.", "[points]", "%.0f")]
-    for ax, (key, scale, title, how, unit, fmt) in zip(axes, panels):
-        vmax = max(scale * res[(c[0], v[0])][key] for c in CONDITIONS for v in VARIANTS)
+    panels = [("coverage", 100, "① Wall with a depth [%]", "higher = fewer holes"),
+              ("wrong", 100, "② Wrong depths [%]", "lower = better  (> 10% off)"),
+              ("fake_per_frame", 1, "③ Fake obstacle points / frame", "lower = better  (→ fake walls)")]
+    for ax, (key, scale, title, note) in zip(axes, panels):
         for j, ((label, _, _), col) in enumerate(zip(CONDITIONS, COLORS)):
-            vals = [scale * res[(label, v[0])][key] for v in VARIANTS]
-            ax.barh(y + (j - 1) * h, vals, height=h - 0.04, color=col, label=label)
-            for yy, val in zip(y + (j - 1) * h, vals):
-                ax.text(val + vmax * 0.01, yy, fmt % val, va="center", fontsize=7, color=TEXT2)
-        header(ax, title, how % Config.max_range if "%.0f m" in how else how)
-        ax.set_yticks(y, [v[1] for v in VARIANTS] if ax is axes[0] else [""] * len(VARIANTS))
+            ax.barh(y + (j - 1) * h, [scale * res[(label, v[0])][key] for v in VARIANTS], height=h - 0.04,
+                    color=col, label=label)
+        ax.set_title(title, loc="left", fontsize=11, fontweight="bold", pad=18)
+        ax.text(0, 1.01, note, transform=ax.transAxes, fontsize=8.5, color=TEXT2, va="bottom")
+        ax.set_yticks(y, names if ax is axes[0] else [""] * len(VARIANTS), fontsize=9.5)
         ax.invert_yaxis()
-        ax.set_xlim(0, vmax * 1.15)
-        ax.set_xlabel(unit)
-        ax.axhspan(-0.5, 0.5, color="#f3f3f3", zorder=0)        # highlight the current pipeline
+        ax.axhspan(-0.5, 0.5, color="#f3f3f3", zorder=0)        # the current pipeline
         ax.grid(True, axis="x", color=GRID_COLOR, lw=0.8); ax.set_axisbelow(True)
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", ncol=3, frameon=False, fontsize=10)
@@ -228,25 +217,40 @@ def plot(res, drive_rows, path):
         for i, (seed, col) in enumerate(zip(seeds, SEED_COLORS)):
             rows = {r["variant"]: r for r in drive_rows if r["seed"] == seed}
             xs = x + (i - (len(seeds) - 1) / 2) * w
-            vals = [rows[v[0]]["map_iou_raw"] for v in VARIANTS]
-            ax.bar(xs, vals, width=w - 0.04, color=col, label="maze seed %d" % seed)
+            ax.bar(xs, [rows[v[0]]["map_iou_raw"] for v in VARIANTS], width=w - 0.04, color=col,
+                   label="maze %d" % seed)
             for xx, v in zip(xs, VARIANTS):
                 r = rows[v[0]]
-                txt = ("reached\n%.0f s" % r["sim_time_s"]) if r["reached"] else "FAILED"
-                txt += "\n%d hits" % r["collisions"]
-                ax.text(xx, r["map_iou_raw"] + 0.01, txt, ha="center", va="bottom", fontsize=7.5,
-                        color="#191919" if r["reached"] else "#dc3c3d", fontweight="normal" if r["reached"] else "bold")
-        ax.set_xticks(x, [v[1].split("\n")[0] for v in VARIANTS])
-        ax.set_ylim(0, 0.8)
-        ax.set_ylabel("map IoU (raw)")
+                ax.text(xx, r["map_iou_raw"] + 0.015, "✓" if r["reached"] else "✗", ha="center", va="bottom",
+                        fontsize=14, fontweight="bold", color="#008a17" if r["reached"] else "#dc3c3d")
+        ax.set_xticks(x, names, fontsize=9.5)
+        ax.set(ylim=(0, 0.75), ylabel="map accuracy (IoU)")
         ax.axvspan(-0.5, 0.5, color="#f3f3f3", zorder=0)
         ax.grid(True, axis="y", color=GRID_COLOR, lw=0.8); ax.set_axisbelow(True)
         ax.legend(frameon=False, fontsize=9, loc="upper right")
-        header(ax, "④ Does the robot still get to the goal? (textured walls, real driving)",
-               "Bars = how well the robot's map matches the true walls (map IoU, higher = better). "
-               "Text = reached the goal or not, and wall collisions (hits).")
+        ax.set_title("④ Real driving (textured walls)", loc="left", fontsize=11, fontweight="bold", pad=18)
+        ax.text(0, 1.01, "✓ reached the goal   ✗ failed", transform=ax.transAxes, fontsize=8.5, color=TEXT2,
+                va="bottom")
     fig.tight_layout(rect=(0, 0, 1, 0.95), h_pad=3, w_pad=2)
     fig.savefig(path, dpi=150)
+
+
+def load_results(out_dir):
+    """Read the CSVs written by main() so the figure can be redrawn without rerunning (--plot-only)"""
+    res = {}
+    with open(os.path.join(out_dir, "depth_filter_ablation.csv"), newline="") as f:
+        for r in csv.DictReader(f):
+            res[(r["condition"], r["variant"])] = dict(coverage=float(r["coverage"]), wrong=float(r["wrong_gt10pct"]),
+                                                       err_med=float(r["rel_err_median"]),
+                                                       fake_per_frame=float(r["fake_points_per_frame"]))
+    drive_rows = []
+    path = os.path.join(out_dir, "depth_filter_ablation_drive.csv")
+    if os.path.exists(path):
+        with open(path, newline="") as f:
+            for r in csv.DictReader(f):
+                drive_rows.append(dict(r, seed=int(r["seed"]), reached=r["reached"] == "True",
+                                       map_iou_raw=float(r["map_iou_raw"])))
+    return res, drive_rows
 
 
 def main(seeds, n_views, drive_seeds, out_dir):
@@ -279,5 +283,9 @@ if __name__ == "__main__":
     ap.add_argument("--views", type=int, default=60, help="random viewpoints per maze")
     ap.add_argument("--drive-seeds", type=int, nargs="*", default=[1, 2], help="mazes to drive (empty = skip)")
     ap.add_argument("--out-dir", default="outputs")
+    ap.add_argument("--plot-only", action="store_true", help="redraw the figure from the saved CSVs")
     a = ap.parse_args()
-    main(a.seeds, a.views, a.drive_seeds, a.out_dir)
+    if a.plot_only:
+        plot(*load_results(a.out_dir), os.path.join(a.out_dir, "depth_filter_ablation.png"))
+    else:
+        main(a.seeds, a.views, a.drive_seeds, a.out_dir)

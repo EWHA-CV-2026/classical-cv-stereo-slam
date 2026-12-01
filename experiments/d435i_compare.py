@@ -99,69 +99,52 @@ def plot(cfg, table, meas, acc, path):
     plt.rcParams.update({"font.size": 9, "axes.edgecolor": "#bdbdbd", "axes.labelcolor": TEXT2,
                          "xtick.color": TEXT2, "ytick.color": TEXT2, "axes.spines.top": False,
                          "axes.spines.right": False})
-    fig = plt.figure(figsize=(14, 6.2))
+    fig = plt.figure(figsize=(14, 5.2))
     gs = fig.add_gridspec(1, 2, width_ratios=[1.15, 1])
     ax = fig.add_subplot(gs[0])
     zz = np.linspace(0.2, 3.0, 200)
     # D435i spec: ≤ 2 % at 2 m, extended over distance with the stereo z² law
     spec = D435I["acc_rel"] * D435I["acc_z"] * (zz / D435I["acc_z"]) ** 2
-    ax.plot(zz, 100 * spec, "--", color=SPEC_COLOR, lw=1.3, label="D435i spec: ≤ 2 % at 2 m (extended with z²)")
+    ax.plot(zz, 100 * spec, "--", color=SPEC_COLOR, lw=1.3, label="D435i spec (≤ 2 % at 2 m)")
     ax.plot([D435I["acc_z"]], [100 * D435I["acc_rel"] * D435I["acc_z"]], "D", color=SPEC_COLOR, ms=6)
-    names = {"textured wall, passive": "Ours: textured wall, cameras only (measured)",
-             "plain wall, projector (bandpass)": "Ours: plain wall + projector (measured)"}
+    names = {"textured wall, passive": "Ours: cameras only", "plain wall, projector (bandpass)": "Ours: + projector"}
     for (label, rows), col in zip(meas.items(), COLORS):
         rows = [r for r in rows if r[0] <= 3.0]
         ax.plot([r[0] for r in rows], [100 * r[1] for r in rows], "-o", color=col, lw=2, ms=4,
                 label=names.get(label, label))
-    ax.annotate("spec point: 4 cm at 2 m", (D435I["acc_z"], 100 * D435I["acc_rel"] * D435I["acc_z"]),
-                xytext=(D435I["acc_z"] - 0.08, 100 * D435I["acc_rel"] * D435I["acc_z"] + 0.6), fontsize=8,
-                color=TEXT2, ha="right")
-    ax.axvline(cfg.max_range, color="#bdbdbd", lw=1, ls=":")
-    ax.text(cfg.max_range + 0.03, 0.97, "our map uses ≤ %.0f m" % cfg.max_range, transform=ax.get_xaxis_transform(),
-            fontsize=8, color=TEXT2, va="top")
     ax.set(xlabel="distance to wall [m]", ylabel="depth error [cm]", xlim=(0, 3.1), ylim=(0, None))
-    ax.set_title("Depth error: our camera vs the D435i spec", loc="left", fontsize=11, fontweight="bold", pad=34)
-    ax.text(0, 1.02, "Ours = median error on walls facing the camera (experiment 2).\n"
-                     "Below the dashed line = at least as accurate as the D435i spec.",
-            transform=ax.transAxes, fontsize=8.5, color=TEXT2, va="bottom")
+    ax.set_title("Depth error vs distance", loc="left", fontsize=11, fontweight="bold", pad=18)
+    ax.text(0, 1.01, "below the dashed line = as accurate as a real D435i", transform=ax.transAxes, fontsize=8.5,
+            color=TEXT2, va="bottom")
     ax.grid(True, color=GRID_COLOR, lw=0.8); ax.set_axisbelow(True)
-    ax.legend(frameon=False, fontsize=8.5, loc="upper left")
+    ax.legend(frameon=False, fontsize=9.5, loc="upper left")
 
     # spec table
     tx = fig.add_subplot(gs[1]); tx.axis("off")
     ours, hi, lo = table
     a_tex = acc.get("textured wall, passive", (np.nan, np.nan))
     a_pro = acc.get("plain wall, projector (bandpass)", (np.nan, np.nan))
-    cells = [
+    cells = [   # only the rows the comparison hinges on; the full table is printed and saved to the CSV
         ["Resolution", ours["resolution"], hi["resolution"], lo["resolution"]],
-        ["Baseline (camera gap)", "%.0f mm" % (1000 * ours["baseline_m"]), "50 mm", "50 mm"],
-        ["Horizontal FOV", "%.0f°" % ours["hfov"], "87°", "87°"],
-        ["Focal length f", "%.0f px" % ours["focal_px"], "%.0f px" % hi["focal_px"], "%.0f px" % lo["focal_px"]],
-        ["f·B (precision factor)", "%.1f" % ours["fB"], "%.1f" % hi["fB"], "%.1f" % lo["fB"]],
-        ["1 px error at 2 m costs", "%.1f cm" % ours["cm_per_px_at_2m"], "%.1f cm" % hi["cm_per_px_at_2m"],
-         "%.1f cm" % lo["cm_per_px_at_2m"]],
-        ["Closest depth", "%.2f m" % ours["min_z_m"], "≈ 0.28 m (spec)", "≈ %.2f m" % lo["min_z_m"]],
-        ["Working range", "%.1f – %.0f m (map)" % (ours["min_z_m"], cfg.max_range), "0.3 – 3 m (spec)",
-         "0.3 – 3 m (spec)"],
-        ["Error at 2 m", "%.1f %% / %.1f %%" % (100 * a_tex[0], 100 * a_pro[0]), "≤ 2 % (spec)", "≤ 2 % (spec)"],
-        ["Matching error", "%.2f / %.2f px" % (a_tex[1], a_pro[1]), "≈ %.2f px*" % hi["spec_disp_err_px"],
-         "≈ %.2f px*" % lo["spec_disp_err_px"]],
-        ["Projector", "visible pattern", "infrared (invisible)", "infrared (invisible)"],
+        ["Camera gap", "%.0f mm" % (1000 * ours["baseline_m"]), "50 mm", "50 mm"],
+        ["1 px error at 2 m", "%.0f cm" % ours["cm_per_px_at_2m"], "%.0f cm" % hi["cm_per_px_at_2m"],
+         "%.0f cm" % lo["cm_per_px_at_2m"]],
+        ["Error at 2 m", "%.1f / %.1f %%" % (100 * a_tex[0], 100 * a_pro[0]), "≤ 2 %", "≤ 2 %"],
+        ["Pattern light", "visible", "infrared", "infrared"],
     ]
-    t = tx.table(cellText=cells, colLabels=["", "Ours (sim)", "D435i\n1280×720", "D435i\n848×480"],
-                 cellLoc="center", colLoc="center", loc="upper center", colWidths=[0.34, 0.24, 0.21, 0.21])
-    t.auto_set_font_size(False); t.set_fontsize(8.5); t.scale(1, 2.0)
+    t = tx.table(cellText=cells, colLabels=["", "Ours", "D435i\n1280×720", "D435i\n848×480"],
+                 cellLoc="center", colLoc="center", loc="upper center", colWidths=[0.31, 0.23, 0.23, 0.23])
+    t.auto_set_font_size(False); t.set_fontsize(10); t.scale(1, 2.6)
     for (r, c), cell in t.get_celld().items():
         cell.set_edgecolor("#e0e0e0")
         if r == 0:
             cell.set_text_props(fontweight="bold"); cell.set_facecolor("#f3f3f3")
         if c == 0:
             cell.set_text_props(ha="left", color=TEXT2); cell._loc = "left"
-        if r in (5, 6) and c > 0:                       # the two rows the comparison hinges on
+        if r == 3 and c > 0:                            # the row the comparison hinges on
             cell.set_facecolor("#fff4ec")
-    tx.set_title("Spec comparison", loc="left", fontsize=11, fontweight="bold", pad=34)
-    tx.text(0, 1.02, "Ours: textured wall (cameras only) / plain wall + projector.\n"
-                     "* matching error the D435i may have and still meet ≤ 2 % at 2 m.",
+    tx.set_title("Spec comparison", loc="left", fontsize=11, fontweight="bold", pad=18)
+    tx.text(0, 1.01, "lower resolution, but a 3× wider camera gap → same precision",
             transform=tx.transAxes, fontsize=8.5, color=TEXT2, va="bottom")
     fig.tight_layout(w_pad=3)
     fig.savefig(path, dpi=150)
