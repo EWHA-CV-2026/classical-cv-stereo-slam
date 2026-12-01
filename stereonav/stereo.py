@@ -24,7 +24,7 @@ compute_depth(left, right)
  └─ "pyramid" → depth_pyramid()
        ① to_gray → pyr_down (Gaussian blur, then keep only even rows/columns: 320×240 → 160×120)
        ② at 160×120, ncc_cost_volume (full disparity range 0~64) + left-right consistency check
-       ③ fill failed pixels with the maximum valid disparity among their neighbors (coarse_fill)
+       ③ (optional, off by default) fill failed pixels with the maximum valid disparity among their neighbors (coarse_fill)
        ④ multiply disparity by 2 and upsample to 320×240, then re-compare only ±search_r candidates with ncc_at_disparity
        ⑤ discard if the maximum is at the edge of the candidate range → subpixel → texture check → finish
 
@@ -163,6 +163,9 @@ class StereoMatcher:
             # at block edges. Without this step the depth valid ratio at 0.3 m from a wall drops to half of single
             # (14% → 7%); filling recovers it to 12%
             # Why the maximum: missing a nearby obstacle is the more dangerous failure
+            # Off by default since 12/1: a far wall next to a near wall receives the near wall's disparity, the ±search_r
+            # re-search on the blocky wall texture can still pass NCC there, and the left-right check runs only at this
+            # coarse level → far walls come out too close and draw fake walls on the map (see config.py coarse_fill)
             k = np.ones((cfg.coarse_fill, cfg.coarse_fill), np.uint8)
             d_fill = cv2.dilate(np.where(valid_c, d_c, 0).astype(np.float32), k).astype(np.int64)
             d_c = np.where(valid_c, d_c, d_fill)
