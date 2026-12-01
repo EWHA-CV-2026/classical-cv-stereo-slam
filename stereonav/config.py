@@ -36,7 +36,10 @@ class Config:
     # pyr_levels    how many times to halve the image. 1 means a coarse search at 160×120 (2 or more is untested)
     # coarse_win    matching window at low resolution [px]. Smaller than the original (9) since the image is smaller
     # coarse_fill   range for filling failed low-resolution pixels from neighboring values [px] (0 disables)
-    #               when disabled, the depth valid ratio at 0.3 m from a wall drops by half (14% → 7%)
+    #               disabled by default (12/1, was 7): the fill takes the nearest neighbor depth and the left-right
+    #               check runs only at low resolution, so far walls next to near walls came out up to ~40% too close
+    #               → fake walls blocked the path (10 mazes: 7/10 → 10/10 reached when disabled, B's analysis)
+    #               cost of disabling: fewer depths very close to a wall (0.3 m: 14% → 7% valid)
     # search_r      range to re-check at full resolution: 2·d_coarse ± search_r [px]
     #               larger is slower; smaller misses more pixels
     # smooth_sigma  Gaussian smoothing σ before matching [px] (0 disables). Use 0.8~1.0 for noise experiments
@@ -45,7 +48,7 @@ class Config:
     stereo_mode: str = "pyramid"
     pyr_levels: int = 1
     coarse_win: int = 5
-    coarse_fill: int = 7
+    coarse_fill: int = 0
     search_r: int = 3
     smooth_sigma: float = 0.0
     noise_std: float = 0.0
