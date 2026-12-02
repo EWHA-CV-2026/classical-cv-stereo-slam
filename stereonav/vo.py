@@ -3,7 +3,8 @@
 update(): SIFT matches to the keyframe → 3D points → ground-plane RANSAC → reprojection refinement
           (PnP with one frame's depth as a fallback; the keyframe is only restarted on a frame with depth).
           With pred_gate_m, results far from the prediction are rejected.
-manhattan_yaw_correction(): yaw from the current frame's local wall directions (walls along the world axes).
+manhattan_yaw_correction(): yaw from the current frame's local wall directions (walls parallel or perpendicular
+                            to an axis measured on the first frame; the world axes are not assumed).
 map_position_correction(): position across walls, fitted to the robot's own occupancy map.
 
 Frames: camera X right, Y down, Z forward / robot base X forward, Y left, Z up.
@@ -32,6 +33,8 @@ YAW_AGREE_DEG, YAW_MIN_SUPPORT = 4.0, 0.6       # walls must agree (angle, lengt
 YAW_MAX_CORR_DEG = 20.0                         # applied at once up to this
 YAW_MAX_CONFIRMED_DEG = 40.0                    # beyond: ambiguous axis, not applied
 YAW_CONFIRM_FRAMES, YAW_CONFIRM_WINDOW, YAW_CONFIRM_SPREAD_DEG = 3, 5, 5.0   # in between: must repeat
+AXIS_FIRST_MIN_LEN_M, AXIS_FIRST_MIN_SUPPORT = 0.3, 0.5   # Manhattan axis from the first frame (agreeing wall, share)
+AXIS_MIN_LEN_M = 0.5                            # on later frames (with YAW_MIN_SUPPORT) if the first one fails
 MAP_MAX_CORR_M, MAP_GAIN = 0.06, 0.25           # map correction: max offset, applied share
 
 
@@ -277,6 +280,7 @@ class PlanarStereoVO:
         self.last_match = None                                 # for visualization (vo_eval.py)
         self._wall_cache = None                                # wall points of the current frame
         self._yaw_calls, self._yaw_large = 0, []               # large yaw corrections awaiting confirmation
+        self.wall_axis, self._axis_tries = None, 0             # Manhattan axis observed at the start [rad]
 
     # ---- Pose ----
     def get_pose(self):
@@ -556,16 +560,39 @@ class PlanarStereoVO:
             self._wall_cache = (key, xy)
         return self._wall_cache[1]
 
-    def manhattan_yaw_correction(self, depth, valid):
-        """Manhattan yaw: walls lie along the world axes, so yaw + wall angle must be a multiple of 90°.
-        Large corrections must repeat; ambiguous ones (near 45°) are skipped. Returns an info dict"""
-        self._yaw_calls += 1
-        info = dict(yaw_ok=False, yaw_status="no_walls", yaw_segments=0, yaw_resid_deg=np.nan, yaw_corr_deg=0.0)
+    def _fix_wall_axis(self, depth, valid):
+        """Measure the Manhattan axis (wall direction modulo 90° in the VO world frame). Relaxed on the very first
+        frame (VO yaw = start yaw, no drift yet); later frames need the usual agreement. Returns an info dict"""
+        self._axis_tries += 1
+        info = dict(yaw_ok=False, yaw_status="fixing_axis", yaw_points=0, yaw_resid_deg=np.nan, yaw_corr_deg=0.0)
         ang, length = local_wall_directions(self._wall_xy(depth, valid))
-        info["yaw_segments"] = int(len(ang))
-        if len(ang) == 0 or length.sum() < YAW_MIN_WALL_M:
+        info["yaw_points"] = int(len(ang))
+        if not len(ang):
             return info
         r = axis_residual(self.get_pose()[2] + ang)
+        med = weighted_median(r, length)
+        agree = length[np.abs(axis_residual(r - med)) < math.radians(YAW_AGREE_DEG)].sum()
+        min_len, min_support = ((AXIS_FIRST_MIN_LEN_M, AXIS_FIRST_MIN_SUPPORT) if self._axis_tries == 1
+                                else (AXIS_MIN_LEN_M, YAW_MIN_SUPPORT))
+        if agree < min_len or agree / length.sum() < min_support:
+            return info
+        self.wall_axis = float(med)
+        info.update(yaw_status="axis_fixed", axis_deg=math.degrees(med))
+        return info
+
+    def manhattan_yaw_correction(self, depth, valid):
+        """Manhattan yaw: walls are parallel or perpendicular to the axis observed at the start, so yaw + wall angle
+        − axis must be a multiple of 90°. Large corrections must repeat; ambiguous ones (near 45°) are skipped.
+        Returns an info dict"""
+        if self.wall_axis is None:
+            return self._fix_wall_axis(depth, valid)
+        self._yaw_calls += 1
+        info = dict(yaw_ok=False, yaw_status="no_walls", yaw_points=0, yaw_resid_deg=np.nan, yaw_corr_deg=0.0)
+        ang, length = local_wall_directions(self._wall_xy(depth, valid))
+        info["yaw_points"] = int(len(ang))
+        if len(ang) == 0 or length.sum() < YAW_MIN_WALL_M:
+            return info
+        r = axis_residual(self.get_pose()[2] + ang - self.wall_axis)
         med = weighted_median(r, length)
         deg = math.degrees(med)
         info["yaw_resid_deg"] = deg

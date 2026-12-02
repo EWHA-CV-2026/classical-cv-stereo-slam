@@ -6,7 +6,8 @@ Ground-truth depth and ground-truth walls are used for evaluation only.
 
 Robot pose (--pose): gt (default) / shadow (drive with GT, only record VO) / vo (drive with VO; GT for evaluation)
     Between VO updates the pose is predicted from the commanded (v, w).
-    --yaw-correct: yaw from wall angles (Manhattan) / --pos-correct: also position from the robot's own map
+    --yaw-correct: yaw from wall directions (Manhattan axis observed at the start)
+    --pos-correct: also position from the robot's own map
 
 Examples
     python run_navigation.py --seed 1
@@ -299,9 +300,10 @@ def parse_args():
                     help="depth 계산 방식: 전체 탐색(single) / Gaussian pyramid(pyramid)")
     ap.add_argument("--pose", choices=POSE_SOURCES, default="gt",
                     help="로봇 위치: 정답(gt) / 정답으로 주행 + VO 기록(shadow) / VO로 주행(vo)")
-    ap.add_argument("--yaw-correct", action="store_true", help="벽 각도(Hough)로 VO yaw 보정 (--pose shadow/vo에서만)")
+    ap.add_argument("--yaw-correct", action="store_true",
+                    help="벽 방향(출발 시 관측한 Manhattan 축)으로 VO yaw 보정 (--pose shadow/vo에서만)")
     ap.add_argument("--pos-correct", action="store_true",
-                    help="벽까지 거리(Hough)로 벽에 수직인 방향의 VO 위치 보정 (--yaw-correct 포함)")
+                    help="로봇이 만든 지도(점유 격자)에 맞춰 벽에 수직인 방향의 VO 위치 보정 (--yaw-correct 포함)")
     ap.add_argument("--no-wall-refine", action="store_true", help="Canny + Hough 벽 보정 끄기 (ablation)")
     ap.add_argument("--projector", action="store_true", help="무늬 투사(액티브 스테레오) 켜기")
     ap.add_argument("--pattern", choices=["bandpass", "dots", "noise", "stripes", "hstripes"],
