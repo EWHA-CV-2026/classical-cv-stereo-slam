@@ -3,8 +3,8 @@
 update(): SIFT matches to the keyframe → 3D points → ground-plane RANSAC → reprojection refinement
           (PnP with one frame's depth as a fallback; the keyframe is only restarted on a frame with depth).
           With pred_gate_m, results far from the prediction are rejected.
-manhattan_yaw_correction(): yaw from the current frame's wall angles (walls along the world axes).
-map_position_correction(): position across walls, fitted to the robot's own map.
+manhattan_yaw_correction(): yaw from the current frame's local wall directions (walls along the world axes).
+map_position_correction(): position across walls, fitted to the robot's own occupancy map.
 
 Frames: camera X right, Y down, Z forward / robot base X forward, Y left, Z up.
 """
@@ -12,6 +12,7 @@ import math
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 # ---------- Tuning ----------
 # Tracking
@@ -158,33 +159,20 @@ def downsample_xy(xy, cell=0.02):
     return np.column_stack([np.bincount(ids, weights=xy[:, k]) / count for k in range(2)])
 
 
-def hough_wall_segments(xy, res=0.02, extent=2.2, min_count=1, hough_thresh=10, min_len_m=0.4, max_gap_m=0.1,
-                        band_m=0.04, min_refit_points=10):
-    """Wall points → top-view image → HoughLinesP; each angle refit by PCA of the nearby points.
-    Returns segment angles [rad] and lengths [m] in the robot frame"""
-    n = int(2 * extent / res)
-    cell = np.floor((xy + extent) / res).astype(int)           # column ← x (forward), row ← y (left)
-    inside = np.all((cell >= 0) & (cell < n), axis=1)
-    count = np.zeros((n, n), np.int32)
-    np.add.at(count, (cell[inside, 1], cell[inside, 0]), 1)
-    img = ((count >= min_count) * 255).astype(np.uint8)
-    lines = cv2.HoughLinesP(img, 1, np.pi / 180, hough_thresh,
-                            minLineLength=int(min_len_m / res), maxLineGap=int(max_gap_m / res))
-    if lines is None:
+def local_wall_directions(xy, res=0.02, radius_m=0.06, max_flatness=0.1, min_extent_m=0.08, min_points=10):
+    """Wall direction every res (downsampled centers) from a PCA of the raw points within radius_m.
+    Corners, clutter and short fragments are dropped. Returns angles [rad] and lengths [m, res each] in the robot frame"""
+    if len(xy) < min_points:
         return np.zeros(0), np.zeros(0)
-    x1, y1, x2, y2 = lines.reshape(-1, 4).T.astype(np.float64)
-    ang, length = np.arctan2(y2 - y1, x2 - x1), np.hypot(x2 - x1, y2 - y1) * res
-    ends = np.column_stack((x1, y1, x2, y2)) * res + 0.5 * res - extent   # pixel centers → metres
-    for i, (ax, ay, bx, by) in enumerate(ends):
-        t = np.array([bx - ax, by - ay]) / max(length[i], 1e-9)
-        d = xy - (ax, ay)
-        along, across = d @ t, d @ np.array([-t[1], t[0]])
-        pts = xy[(np.abs(across) <= band_m) & (along >= -res) & (along <= length[i] + res)]
-        if len(pts) < min_refit_points:
-            continue                                           # keep the Hough angle
-        axis = np.linalg.eigh(np.cov((pts - pts.mean(0)).T))[1][:, 1]
-        ang[i] = math.atan2(axis[1], axis[0]) if axis @ t >= 0 else math.atan2(-axis[1], -axis[0])
-    return ang, length
+    tree = cKDTree(xy)
+    ang = []
+    for nb in tree.query_ball_point(downsample_xy(xy, res), radius_m):
+        if len(nb) < min_points:
+            continue
+        values, vectors = np.linalg.eigh(np.cov(xy[nb].T))
+        if values[0] < max_flatness * values[1] and values[1] >= min_extent_m ** 2 / 12:   # line-like and long enough
+            ang.append(math.atan2(vectors[1, 1], vectors[0, 1]))
+    return np.array(ang), np.full(len(ang), res)
 
 
 def axis_residual(a):
@@ -198,84 +186,51 @@ def weighted_median(x, w):
     return float(x[i][np.searchsorted(c, 0.5 * c[-1])])
 
 
-def measured_map_lines(segments, points, resolution):
-    """Refit the map's Hough segments (N×4) to the occupied cells along them"""
-    points = np.asarray(points, float).reshape(-1, 2)
-    fitted = []
-    for ends in np.asarray(segments).reshape(-1, 2, 2):
-        direction = ends[1] - ends[0]
-        length = np.linalg.norm(direction)
-        if length < .1:
-            continue
-        tangent = direction / length
-        normal = np.array([-tangent[1], tangent[0]])
-        along = (points - ends[0]) @ tangent
-        support = points[(np.abs((points - ends[0]) @ normal) <= 2 * resolution)
-                         & (along >= -resolution) & (along <= length + resolution)]
-        if len(support) < 6:
-            continue
-        center = np.median(support, axis=0)
-        values, vectors = np.linalg.eigh(np.cov((support - center).T))
-        axis = vectors[:, 1]
-        if values[0] > .05 * values[1] or abs(axis @ tangent) < math.cos(math.radians(10)):
-            continue
-        n = np.array([-axis[1], axis[0]])
-        center = support.mean(axis=0)
-        projected = center + ((ends - center) @ axis)[:, None] * axis
-        if any(abs(n @ old_normal) > math.cos(math.radians(3))
-               and abs(n @ (projected.mean(axis=0) - old.mean(axis=0))) < resolution / 2
-               and np.linalg.norm(projected.mean(axis=0) - old.mean(axis=0)) < .5 * (length + np.linalg.norm(old[1] - old[0]))
-               for old, old_normal in fitted):
-            continue                                          # duplicate
-        fitted.append((projected, n))
-    return np.array([line.ravel() for line, _ in fitted], float).reshape(-1, 4)
+def map_distance_field(occupancy, resolution):
+    """Distance [m] from each map cell center to the nearest occupied cell"""
+    free = np.where(np.asarray(occupancy, bool), 0, 255).astype(np.uint8)
+    return cv2.distanceTransform(free, cv2.DIST_L2, 5).astype(np.float64) * resolution
 
 
-def match_map_walls(points, segments, initial_pose, uncertainty=0.):
-    """Point-to-line fit (IRLS) of wall points to map lines for (x, y) at a fixed yaw; only observable directions
-    move (not along a single wall). Returns (pose, quality) or None"""
-    if len(points) < 20 or not len(segments):
+def _sample_field(field, xy, origin, resolution):
+    """Bilinear distance and gradient at world points (between cell centers). Returns value, grad (N×2), inside"""
+    H, W = field.shape
+    fx = (xy[:, 0] - origin[0]) / resolution - 0.5
+    fy = (xy[:, 1] - origin[1]) / resolution - 0.5
+    x0, y0 = np.floor(fx).astype(int), np.floor(fy).astype(int)
+    inside = (x0 >= 0) & (x0 < W - 1) & (y0 >= 0) & (y0 < H - 1)
+    x0, y0 = np.clip(x0, 0, W - 2), np.clip(y0, 0, H - 2)
+    ax, ay = fx - x0, fy - y0
+    d00, d10 = field[y0, x0], field[y0, x0 + 1]
+    d01, d11 = field[y0 + 1, x0], field[y0 + 1, x0 + 1]
+    value = (1 - ax) * (1 - ay) * d00 + ax * (1 - ay) * d10 + (1 - ax) * ay * d01 + ax * ay * d11
+    gx = ((1 - ay) * (d10 - d00) + ay * (d11 - d01)) / resolution
+    gy = ((1 - ax) * (d01 - d00) + ax * (d11 - d10)) / resolution
+    return value, np.column_stack((gx, gy)), inside
+
+
+def match_distance_field(points, field, origin, resolution, initial_pose, gate_m=0.15):
+    """Fit wall points (robot frame) to the map's distance field for (x, y) at a fixed yaw (Gauss–Newton, Huber);
+    only observable directions move (not along a single wall). Returns (pose, quality) or None"""
+    if len(points) < 20:
         return None
-    ends = segments.reshape(-1, 2, 2)
-    direction = ends[:, 1] - ends[:, 0]
-    length = np.linalg.norm(direction, axis=1)
-    usable = length >= .1
-    ends, direction, length = ends[usable], direction[usable], length[usable]
-    if not len(length):
-        return None
-    tangent = direction / length[:, None]
-    normals = np.column_stack((-tangent[:, 1], tangent[:, 0]))
     initial = np.asarray(initial_pose, dtype=float)
-    pose = initial.copy()
-    fixed_ids = None
-
     rotated = points @ _rot_z(initial[2])[:2, :2].T           # yaw is fixed
-
-    def residuals(pose):
-        delta = rotated[:, None, :] + pose[:2] - ends[None, :, 0]
-        distance = np.einsum('nki,ki->nk', delta, normals)
-        along = np.einsum('nki,ki->nk', delta, tangent)
-        gap = np.maximum(np.maximum(-along, along - length), 0.)
-        ids = np.argmin(distance ** 2 + gap ** 2, axis=1) if fixed_ids is None else fixed_ids
-        rows = np.arange(len(points))
-        r = distance[rows, ids]
-        good = (np.abs(r) < .15) & (gap[rows, ids] < .1)
-        return r, normals[ids], good, ids                     # Jacobian = wall normal
-
-    fixed_ids = residuals(initial)[3]                         # keep a step from jumping to a different line
+    value, _, inside = _sample_field(field, rotated + initial[:2], origin, resolution)
+    near = inside & (value < gate_m)                          # points that belong to a mapped wall
+    if near.sum() < 20:
+        return None
+    pts = rotated[near]
+    pose = initial.copy()
     for _ in range(15):
-        r, J, good, _ = residuals(pose)
-        if good.sum() < 20:
-            return None
-        A, error = J[good], r[good]
-        error = np.sign(error) * np.maximum(np.abs(error) - uncertainty, 0.)
-        weight = np.minimum(1., .02 / np.maximum(np.abs(error), 1e-12))
-        values, vectors = np.linalg.eigh(A.T @ (weight[:, None] * A))
+        r, J, ok = _sample_field(field, pts + pose[:2], origin, resolution)
+        weight = ok * np.minimum(1., .02 / np.maximum(r, 1e-12))
+        values, vectors = np.linalg.eigh(J.T @ (weight[:, None] * J))
         observed = values > max(values[-1] * .01, 1e-8)
         if observed.sum() < 1:
-            return None
+            break                                             # every point already on a wall
         V = vectors[:, observed]
-        step = -V @ ((V.T @ (A.T @ (weight * error))) / values[observed])
+        step = -V @ ((V.T @ (J.T @ (weight * r))) / values[observed])
         if not np.isfinite(step).all() or np.linalg.norm(step) > .2:
             return None
         candidate = initial.copy()
@@ -284,19 +239,16 @@ def match_map_walls(points, segments, initial_pose, uncertainty=0.):
         pose = candidate
         if converged:
             break
-    r, J, good, ids = residuals(pose)
-    inliers = good & (np.abs(r) < .04)
-    if inliers.sum() < 20 or inliers.mean() < .55:
+    r, J, ok = _sample_field(field, pts + pose[:2], origin, resolution)
+    inliers = ok & (r < .04)
+    if inliers.sum() < 20 or inliers.sum() / len(points) < .55:
         return None
-    median = float(np.median(np.abs(r[inliers])))
     Ji = J[inliers]
     values = np.linalg.eigvalsh(Ji.T @ Ji)
     rank = int(np.sum(values > max(values[-1] * .01, 1e-8)))   # 1: one wall direction, 2: both
-    if median > .025 or rank < 1:
+    if np.median(r[inliers]) > .025 or rank < 1:
         return None
-    matched = np.unique(ids[inliers])
-    return pose, dict(rank=rank, inliers=int(inliers.sum()), ratio=float(inliers.mean()),
-                      residual=median, lines=len(matched), length=float(length[matched].sum()))
+    return pose, dict(rank=rank, inliers=int(inliers.sum()), ratio=float(inliers.sum() / len(points)))
 
 
 # ---------- Visual odometry ----------
@@ -609,7 +561,7 @@ class PlanarStereoVO:
         Large corrections must repeat; ambiguous ones (near 45°) are skipped. Returns an info dict"""
         self._yaw_calls += 1
         info = dict(yaw_ok=False, yaw_status="no_walls", yaw_segments=0, yaw_resid_deg=np.nan, yaw_corr_deg=0.0)
-        ang, length = hough_wall_segments(self._wall_xy(depth, valid))
+        ang, length = local_wall_directions(self._wall_xy(depth, valid))
         info["yaw_segments"] = int(len(ang))
         if len(ang) == 0 or length.sum() < YAW_MIN_WALL_M:
             return info
@@ -637,16 +589,15 @@ class PlanarStereoVO:
         info.update(yaw_ok=True, yaw_status=status, yaw_corr_deg=-deg)
         return info
 
-    def map_position_correction(self, depth, valid, map_lines, map_points, resolution):
-        """Fit the current wall points to the map's wall lines at the current yaw (call before adding this frame
-        to the map). Offsets up to MAP_MAX_CORR_M are applied with MAP_GAIN. Returns an info dict"""
-        info = dict(map_ok=False, map_status="map_empty", map_lines=0, map_offset_m=np.nan, pos_dx_m=0.0, pos_dy_m=0.0)
-        map_lines = np.asarray(map_lines, float).reshape(-1, 4)
-        if not len(map_lines):
+    def map_position_correction(self, depth, valid, occupancy, origin, resolution):
+        """Fit the current wall points to the map's occupied cells (distance field) at the current yaw (call before
+        adding this frame to the map). Offsets up to MAP_MAX_CORR_M are applied with MAP_GAIN. Returns an info dict"""
+        info = dict(map_ok=False, map_status="map_empty", map_inliers=0, map_offset_m=np.nan, pos_dx_m=0.0, pos_dy_m=0.0)
+        if not np.any(occupancy):
             return info
-        reference = measured_map_lines(map_lines, map_points, resolution)
+        field = map_distance_field(occupancy, resolution)
         points = downsample_xy(self._wall_xy(depth, valid))
-        fit = match_map_walls(points, reference, self.get_pose(), uncertainty=resolution / 2)
+        fit = match_distance_field(points, field, origin, resolution, self.get_pose())
         if fit is None:
             info["map_status"] = "map_alignment_failed"
             return info
@@ -654,7 +605,7 @@ class PlanarStereoVO:
         x, y, _ = self.get_pose()
         dx, dy = candidate[0] - x, candidate[1] - y
         offset = math.hypot(dx, dy)
-        info.update(map_lines=quality["lines"], map_offset_m=offset)
+        info.update(map_inliers=quality["inliers"], map_offset_m=offset)
         if offset > MAP_MAX_CORR_M:
             info["map_status"] = "too_large"
             return info

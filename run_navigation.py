@@ -50,16 +50,6 @@ def camera_from_pose(x, y, yaw, z, T_base_cam):
     return T[:3, 3].copy(), forward.copy(), -right, -down
 
 
-def map_wall_lines(omap):
-    """Map Hough wall segments (world, N×4) and occupied cells (M×2) for VO's position correction"""
-    occupancy = omap.raw_occupancy()
-    _, lines = omap.refine_walls(occupancy.astype(np.uint8))
-    lines = np.array([np.concatenate((omap.to_world((y1, x1)), omap.to_world((y2, x2))))
-                      for x1, y1, x2, y2 in lines], dtype=float).reshape(-1, 4)
-    points = np.array([omap.to_world(rc) for rc in zip(*np.nonzero(occupancy))]).reshape(-1, 2)
-    return lines, points
-
-
 def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="gt", yaw_correct=False,
         pos_correct=False):
     if pose_source not in POSE_SOURCES:
@@ -137,8 +127,8 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
                     corr = vo.manhattan_yaw_correction(est_depth, valid)
                     yaw_ok.append(corr["yaw_ok"])
                     if pos_correct:
-                        corr.update(vo.map_position_correction(est_depth, valid, *map_wall_lines(vo_map),
-                                                               resolution=cfg.grid_res))
+                        corr.update(vo.map_position_correction(est_depth, valid, vo_map.raw_occupancy(),
+                                                               (vo_map.gx0, vo_map.gy0), cfg.grid_res))
                         map_ok.append(corr["map_ok"])
                     vo_time += time.time() - ts
                     est[:] = vo.get_pose()
