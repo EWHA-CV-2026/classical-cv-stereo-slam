@@ -4,12 +4,19 @@ import numpy as np
 
 
 def gt_wall_grid(omap, segments, wall_t):
-    """Ground-truth walls drawn onto the map grid"""
-    g = np.zeros((omap.gn_y, omap.gn_x), np.uint8)
+    """Ground-truth walls drawn onto the map grid with their real thickness: every cell the wall box overlaps is a wall
+    (wall centers lie exactly on cell boundaries, so a 6 cm wall covers 2 cells; drawing only the cell containing the
+    center marked half of the wall and counted correct cells on the other side as false walls)"""
+    r, eps = omap.cfg.grid_res, 1e-6
+    g = np.zeros((omap.gn_y, omap.gn_x), bool)
     for x0, y0, x1, y1 in segments:
-        r0, c0 = omap.to_cell((x0, y0)); r1, c1 = omap.to_cell((x1, y1))
-        cv2.line(g, (c0, r0), (c1, r1), 1, thickness=max(1, int(wall_t / omap.cfg.grid_res)))
-    return g > 0
+        # same box as SimWorld builds: segment extended by wall_t / 2 on every side
+        xa, xb = min(x0, x1) - wall_t / 2, max(x0, x1) + wall_t / 2
+        ya, yb = min(y0, y1) - wall_t / 2, max(y0, y1) + wall_t / 2
+        c0, c1 = int(np.floor((xa - omap.gx0) / r + eps)), int(np.ceil((xb - omap.gx0) / r - eps))
+        r0, r1 = int(np.floor((ya - omap.gy0) / r + eps)), int(np.ceil((yb - omap.gy0) / r - eps))
+        g[max(r0, 0):max(r1, 0), max(c0, 0):max(c1, 0)] = True
+    return g
 
 
 def map_iou(omap, occ, gt):
