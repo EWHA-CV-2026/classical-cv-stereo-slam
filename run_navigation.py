@@ -1,6 +1,7 @@
 """Main entry point: maze navigation with our own stereo depth camera (no LiDAR)
 
 The robot does not know the maze map; it only knows the goal coordinates.
+The goal is the maze exit: the farthest cell lies on the outer wall, which is open; the robot drives out through it.
 Every perceive_dt: render stereo → compute depth → update map → replan with A*; follow the path in between.
 Ground-truth depth and ground-truth walls are used for evaluation only.
 
@@ -30,7 +31,7 @@ from stereonav.config import CAMERA_PRESETS, Config
 from stereonav.depth_source import DEPTH_SOURCES, make_depth_source
 from stereonav.evaluation import depth_error, gt_wall_grid, map_iou, wall_valid_ratio
 from stereonav.mapping import OccupancyMap
-from stereonav.maze import cell_center, farthest_cell, make_maze, wall_segments
+from stereonav.maze import STEP, cell_center, exit_side as maze_exit_side, farthest_cell, make_maze, wall_segments
 from stereonav.planner import astar
 from stereonav.visualization import Visualizer
 from stereonav.vo import PlanarStereoVO, left_camera_extrinsic, pose_matrix, wrap_angle
@@ -38,11 +39,15 @@ from stereonav.world import SimWorld
 
 POSE_SOURCES = ("gt", "shadow", "vo")
 YAW_RATE_SCALE = 0.4      # Husky turns ~20–46% of the commanded yaw rate (wheel slip); for the prediction only
-# --pose vo arrival (success is still judged on the actual position with cfg.goal_tol)
+# --pose vo arrival (success is still judged on the actual position: past the exit)
 VO_STOP_TOL = 0.1         # stop when the estimate is this close to the goal (margin for the VO error)
 VO_ARRIVE_CONFIRM = 2     # on this many perception frames in a row
 VO_SLOW_RADIUS = 0.5      # slow down inside this radius
 VO_PRED_GATE_M = 0.2      # reject VO results this far from the prediction
+# Exit: the goal cell's outer wall is open; drive out through it
+EXIT_OUT_M = 0.4          # target point this far beyond the outer wall line (map margin is 0.5 m)
+EXIT_PASS_M = 0.2         # success: actual center beyond the outer wall line by this much
+EXIT_STOP_TOL = 0.1       # gt/shadow: stop this close to the target point (0.4 - 0.1 > EXIT_PASS_M, with margin)
 
 
 def camera_from_pose(x, y, yaw, z, T_base_cam):
@@ -60,8 +65,9 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
     pos_correct = pos_correct and yaw_correct
     # ---- Maze and world ----
     walls = make_maze(cfg.maze_w, cfg.maze_h, cfg.seed)
-    start, goal = (0, 0), farthest_cell(walls, (0, 0))
-    goal_xy = cell_center(goal, cfg.cell)
+    start, goal = (0, 0), farthest_cell(walls, (0, 0))        # goal = exit cell (on the outer wall)
+    exit_side = maze_exit_side(walls, goal)
+    goal_xy = cell_center(goal, cfg.cell) + np.array(STEP[exit_side], float) * (0.5 * cfg.cell + EXIT_OUT_M)
     segments = wall_segments(walls, cfg.maze_w, cfg.maze_h, cfg.cell)
     world = SimWorld(cfg, segments, cell_center(start, cfg.cell), goal_xy)
     if verbose:
@@ -73,6 +79,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
 
     depth_src = make_depth_source(cfg)                         # our stereo (default) / ground truth / virtual D435i
     omap = OccupancyMap(cfg)
+    omap.open_exit(goal, exit_side)                            # the robot knows the boundary, exit included
     vis = Visualizer(cfg, omap, goal_xy) if record else None
 
     # ---- Visual odometry (shadow / vo) ----
@@ -108,7 +115,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
             pos, yaw = np.array([est[0], est[1], base_z]), est[2]
         else:
             pos, yaw = gt_pos, gt_yaw
-        if pose_source != "vo" and np.linalg.norm(goal_xy - pos[:2]) < cfg.goal_tol:   # gt/shadow: as before
+        if pose_source != "vo" and np.linalg.norm(goal_xy - pos[:2]) < EXIT_STOP_TOL:   # gt/shadow: stop at once
             break
 
         # ---- Perception & replanning ----
@@ -208,7 +215,10 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
 
     world.set_wheels(0, 0)
     gt_final = world.robot_pose()[0][:2]
-    reached = bool(np.linalg.norm(goal_xy - gt_final) < cfg.goal_tol)   # success is judged by the actual position
+    # success is judged by the actual position: center past the outer wall line at the exit
+    line = {"W": 0.0, "E": cfg.maze_w * cfg.cell, "S": 0.0, "N": cfg.maze_h * cfg.cell}[exit_side]
+    beyond = float(((gt_final[0] if exit_side in "WE" else gt_final[1]) - line) * (1 if exit_side in "EN" else -1))
+    reached = beyond > EXIT_PASS_M
 
     # ---- Evaluation ----
     gt_walls = gt_wall_grid(omap, segments, cfg.wall_t)
@@ -239,6 +249,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
         "stereo_s_per_frame": stereo_time / max(replans, 1),
         "wall_time_s": round(time.time() - t0, 1),
     }
+    metrics.update(exit_cell=list(goal), exit_side=exit_side, beyond_wall_m=beyond)
     if vo is not None:
         metrics.update({
             "vo_tracking_rate": float(np.mean(vo_ok)) if vo_ok else None,
@@ -258,6 +269,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
               % (reached, metrics["sim_time_s"], collisions, metrics["contact_time_s"]))
         print("재계획 %d회 | depth 상대오차(중앙값) %.1f%% | 측정 범위 내 depth 획득률 %.0f%%"
               % (replans, 100 * (metrics["depth_rel_err_median"] or 0), 100 * (metrics["depth_valid_ratio"] or 0)))
+        print("출구 %s%s | 바깥벽 선 밖으로 %.2f m" % (goal, exit_side, beyond))
         if metrics["wall_valid_ratio"] is not None:
             print("벽 픽셀 depth 획득률 %.0f%% (벽이 2m 안에 보인 프레임 기준)" % (100 * metrics["wall_valid_ratio"]))
         print("스테레오 계산 평균 %.2fs/프레임 | 전체 계산 시간 %.0fs" % (metrics["stereo_s_per_frame"], metrics["wall_time_s"]))

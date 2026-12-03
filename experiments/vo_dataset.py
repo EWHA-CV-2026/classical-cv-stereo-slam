@@ -48,7 +48,7 @@ def maze_path(walls, start, goal):
         c = q.popleft()
         for d, (dx, dy) in STEP.items():
             n = (c[0] + dx, c[1] + dy)
-            if d not in walls[c[0]][c[1]] and n not in prev:
+            if d not in walls[c[0]][c[1]] and 0 <= n[0] < len(walls) and 0 <= n[1] < len(walls[0]) and n not in prev:
                 prev[n] = c; q.append(n)
     path, node = [], goal
     while node is not None:
