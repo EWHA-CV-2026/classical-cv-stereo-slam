@@ -25,6 +25,19 @@ class OccupancyMap:
         self.inside = (wx > h) & (wx < cfg.maze_w * cfg.cell - h) & (wy > h) & (wy < cfg.maze_h * cfg.cell - h)
         self.infl_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(cfg.inflate / r) + 1,) * 2)
 
+    def open_exit(self, c, side):
+        """Exit maze: the known boundary gets a lane through the exit of cell c (cell width, out to the map edge)"""
+        cfg, r, h, C = self.cfg, self.cfg.grid_res, self.cfg.wall_t / 2, self.cfg.cell
+        ys, xs = np.mgrid[0:self.gn_y, 0:self.gn_x]
+        wx, wy = self.gx0 + (xs + 0.5) * r, self.gy0 + (ys + 0.5) * r
+        if side in "WE":
+            lane = (wy > c[1] * C + h) & (wy < (c[1] + 1) * C - h)
+            lane &= (wx < C) if side == "W" else (wx > (cfg.maze_w - 1) * C)
+        else:
+            lane = (wx > c[0] * C + h) & (wx < (c[0] + 1) * C - h)
+            lane &= (wy < C) if side == "S" else (wy > (cfg.maze_h - 1) * C)
+        self.inside |= lane
+
     # ---- Coordinate transforms ----
     def to_cell(self, xy):
         r = self.cfg.grid_res
