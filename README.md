@@ -128,7 +128,7 @@ Without this step, `python` may point to a different Python installation that ha
    python run_navigation.py --seed 1
    python run_navigation.py --seed 1 --stereo-mode single     # full-search matching (slow)
    python run_navigation.py --seed 1 --wall-style plain       # plain (textureless) walls
-   python run_navigation.py --seed 1 --no-wall-refine         # disable Hough wall refinement
+   python run_navigation.py --seed 1 --wall-refine            # enable Canny + Hough wall refinement (off by default)
    python run_navigation.py --seed 3 --no-video               # metrics only (fast)
    python run_navigation.py --seed 1 --max-sim-sec 60         # limit simulated driving time
    python run_navigation.py --seed 1 --wall-style plain --projector                  # active stereo (band-pass pattern)

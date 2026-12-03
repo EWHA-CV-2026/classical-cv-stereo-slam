@@ -87,7 +87,11 @@ class Config:
     hit_max: int = 4             # cap on obstacle votes (so free-space observations can clear them)
 
     # ---- Wall line refinement (Canny + Hough) ----
-    use_wall_refine: bool = True
+    # Off by default (12/3). Canny finds both sides of a wall blob, so every wall became two parallel lines drawn next
+    # to it: map IoU 0.66 → 0.47 with the real-thickness GT. Driving (10 exit mazes, VO + projector) was the same with
+    # it on or off (10/10 both); the corridor that closed only moved from one maze to another (seed 0 on, seed 8 off),
+    # and the inflation fallback in planning_grid fixes both. Turn on with --wall-refine for the ablation
+    use_wall_refine: bool = False
     hough_thresh: int = 15       # Hough voting threshold
     min_line_len: float = 0.30   # ignore segments shorter than this [m]
     max_line_gap: float = 0.25   # join gaps shorter than this [m]
