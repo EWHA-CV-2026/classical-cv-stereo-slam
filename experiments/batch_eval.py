@@ -23,7 +23,7 @@ def main():
     ap.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3, 7])
     ap.add_argument("--wall-style", choices=["noise", "plain"], default=Config.wall_style)
     ap.add_argument("--stereo-mode", choices=["single", "pyramid"], default=Config.stereo_mode)
-    ap.add_argument("--no-wall-refine", action="store_true")
+    ap.add_argument("--wall-refine", action="store_true", help="turn on Canny + Hough wall refinement (off by default)")
     ap.add_argument("--projector", action="store_true", help="enable pattern projection (active stereo)")
     ap.add_argument("--pattern", choices=["bandpass", "dots", "noise", "stripes", "hstripes"],
                     default=Config.proj_pattern, help="projected pattern (used with --projector)")
@@ -38,7 +38,7 @@ def main():
     rows = []
     for seed in a.seeds:
         cfg = Config.from_camera(a.camera, seed=seed, wall_style=a.wall_style, stereo_mode=a.stereo_mode,
-                                 use_wall_refine=not a.no_wall_refine, max_sim_sec=a.max_sim_sec,
+                                 use_wall_refine=a.wall_refine, max_sim_sec=a.max_sim_sec,
                                  projector=a.projector, proj_pattern=a.pattern, depth_source=a.depth_source)
         m = run(cfg, record=False, out_dir=a.out_dir, verbose=False)
         rows.append(m)
@@ -49,7 +49,7 @@ def main():
                              "_proj-%s" % a.pattern if a.projector else "",   # same suffixes as run_navigation.py
                              "_cam-%s" % a.camera if a.camera != "default" else "",
                              "_depth-%s" % a.depth_source if a.depth_source != "stereo" else "",
-                             "_norefine" if a.no_wall_refine else "")
+                             "_refine" if a.wall_refine else "")
     path = os.path.join(a.out_dir, "batch_%s.csv" % tag)
     os.makedirs(a.out_dir, exist_ok=True)
     with open(path, "w", newline="") as f:

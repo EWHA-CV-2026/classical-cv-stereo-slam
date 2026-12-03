@@ -13,7 +13,7 @@ Robot pose (--pose): gt (default) / shadow (drive with GT, only record VO) / vo 
 Examples
     python run_navigation.py --seed 1
     python run_navigation.py --seed 3 --no-video --max-sim-sec 120
-    python run_navigation.py --seed 1 --no-wall-refine --wall-style plain
+    python run_navigation.py --seed 1 --wall-refine --wall-style plain
     python run_navigation.py --seed 1 --stereo-mode single
     python run_navigation.py --seed 1 --pose vo
     python run_navigation.py --seed 1 --pose vo --yaw-correct
@@ -99,6 +99,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
     path_world, path_cells = None, None
     collision_steps, collisions, step, replans, no_path = 0, 0, 0, 0, 0
     recover_until, was_touching = -1, False
+    fallback_plans = 0                                         # replans that needed the smaller inflation
     perceive_every = int(cfg.perceive_dt * 240)
     t0 = time.time(); stereo_time = 0.0; vo_time = 0.0
     reached = False
@@ -168,6 +169,12 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
             omap.update(omap.depth_to_points(est_depth, valid, cam), cam)
             occ, blocked, cost = omap.planning_grid(pos[:2], goal_xy)
             path_cells = astar(blocked, cost, omap.to_cell(pos[:2]), omap.to_cell(goal_xy)); replans += 1
+            if path_cells is None:                             # corridor closed by inflation → retry with a smaller one
+                _, blocked_fb, cost_fb = omap.planning_grid(pos[:2], goal_xy, fallback=True)
+                path_cells = astar(blocked_fb, cost_fb, omap.to_cell(pos[:2]), omap.to_cell(goal_xy))
+                if path_cells is not None:
+                    fallback_plans += 1
+                    blocked = blocked_fb                       # show what was actually planned on
             if path_cells is None:
                 no_path += 1
                 path_world = None                              # discard the previous path if no path is found
@@ -240,6 +247,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
         "contact_time_s": round(collision_steps / 240, 1),
         "replans": replans,
         "no_path": no_path,
+        "fallback_plans": fallback_plans,
         "goal_blocked": bool(blocked[omap.to_cell(goal_xy)]),
         "depth_rel_err_median": float(np.median(depth_errs)) if depth_errs else None,
         "depth_valid_ratio": float(np.mean(valid_ratios)) if valid_ratios else None,
@@ -324,7 +332,7 @@ def parse_args():
                     help="벽 방향(출발 시 관측한 Manhattan 축)으로 VO yaw 보정 (--pose shadow/vo에서만)")
     ap.add_argument("--pos-correct", action="store_true",
                     help="로봇이 만든 지도(점유 격자)에 맞춰 벽에 수직인 방향의 VO 위치 보정 (--yaw-correct 포함)")
-    ap.add_argument("--no-wall-refine", action="store_true", help="Canny + Hough 벽 보정 끄기 (ablation)")
+    ap.add_argument("--wall-refine", action="store_true", help="Canny + Hough 벽 보정 켜기 (ablation, 기본은 꺼짐)")
     ap.add_argument("--projector", action="store_true", help="무늬 투사(액티브 스테레오) 켜기")
     ap.add_argument("--pattern", choices=["bandpass", "dots", "noise", "stripes", "hstripes"],
                     default=Config.proj_pattern, help="투사 무늬 종류 (--projector와 함께 사용)")
@@ -341,7 +349,7 @@ def parse_args():
 if __name__ == "__main__":
     a = parse_args()
     cfg = Config.from_camera(a.camera, seed=a.seed, max_sim_sec=a.max_sim_sec, wall_style=a.wall_style,
-                             stereo_mode=a.stereo_mode, use_wall_refine=not a.no_wall_refine,
+                             stereo_mode=a.stereo_mode, use_wall_refine=a.wall_refine,
                              projector=a.projector, proj_pattern=a.pattern, depth_source=a.depth_source)
     run(cfg, record=not a.no_video, out_dir=a.out_dir, fps=a.fps, pose_source=a.pose, yaw_correct=a.yaw_correct,
         pos_correct=a.pos_correct)
