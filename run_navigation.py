@@ -99,6 +99,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
     path_world, path_cells = None, None
     collision_steps, collisions, step, replans, no_path = 0, 0, 0, 0, 0
     recover_until, was_touching = -1, False
+    fallback_plans = 0                                         # replans that needed the smaller inflation
     perceive_every = int(cfg.perceive_dt * 240)
     t0 = time.time(); stereo_time = 0.0; vo_time = 0.0
     reached = False
@@ -168,6 +169,12 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
             omap.update(omap.depth_to_points(est_depth, valid, cam), cam)
             occ, blocked, cost = omap.planning_grid(pos[:2], goal_xy)
             path_cells = astar(blocked, cost, omap.to_cell(pos[:2]), omap.to_cell(goal_xy)); replans += 1
+            if path_cells is None:                             # corridor closed by inflation → retry with a smaller one
+                _, blocked_fb, cost_fb = omap.planning_grid(pos[:2], goal_xy, fallback=True)
+                path_cells = astar(blocked_fb, cost_fb, omap.to_cell(pos[:2]), omap.to_cell(goal_xy))
+                if path_cells is not None:
+                    fallback_plans += 1
+                    blocked = blocked_fb                       # show what was actually planned on
             if path_cells is None:
                 no_path += 1
                 path_world = None                              # discard the previous path if no path is found
@@ -240,6 +247,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
         "contact_time_s": round(collision_steps / 240, 1),
         "replans": replans,
         "no_path": no_path,
+        "fallback_plans": fallback_plans,
         "goal_blocked": bool(blocked[omap.to_cell(goal_xy)]),
         "depth_rel_err_median": float(np.median(depth_errs)) if depth_errs else None,
         "depth_valid_ratio": float(np.mean(valid_ratios)) if valid_ratios else None,

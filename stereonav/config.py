@@ -95,6 +95,11 @@ class Config:
 
     # ---- Path planning ----
     inflate: float = 0.28        # obstacle inflation radius [m]
+    inflate_fallback: float = 0.20   # no path with `inflate` → plan once more with this radius. With VO the same wall is
+                                 # drawn at slightly different places and gets 0.15–0.2 m thick, which closed 1 m
+                                 # corridors (seed 1: 82% of the no-path replans had a path at 0.20). Still larger than
+                                 # half the robot width (~0.17 m), so paths that scrape the body along a wall stay blocked
+    escape_clear: float = 0.12   # robot inside the inflated zone: cells this far from a wall are opened around it [m]
     clearance: float = 0.55      # path cost increases within this distance of a wall [m]
 
     # ---- Driving ----

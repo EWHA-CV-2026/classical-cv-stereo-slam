@@ -24,6 +24,8 @@ class OccupancyMap:
         h = cfg.wall_t / 2
         self.inside = (wx > h) & (wx < cfg.maze_w * cfg.cell - h) & (wy > h) & (wy < cfg.maze_h * cfg.cell - h)
         self.infl_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(cfg.inflate / r) + 1,) * 2)
+        self.infl_fallback_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(cfg.inflate_fallback / r) + 1,) * 2)
+        self.escape_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(cfg.escape_clear / r) + 1,) * 2)
 
     def open_exit(self, c, side):
         """Exit maze: the known boundary gets a lane through the exit of cell c (cell width, out to the map edge)"""
@@ -129,14 +131,23 @@ class OccupancyMap:
         return occ
 
     # ---- Planning grid ----
-    def planning_grid(self, robot_xy, goal_xy):
-        """Returns: obstacles (bool), cells the robot center cannot enter (bool), per-cell travel cost"""
+    def planning_grid(self, robot_xy, goal_xy, fallback=False):
+        """Returns: obstacles (bool), cells the robot center cannot enter (bool), per-cell travel cost
+        fallback=True inflates by cfg.inflate_fallback instead of cfg.inflate (used only when no path was found)"""
         cfg = self.cfg
         occ = self.refined_occupancy().astype(np.uint8)
         occ_plan = occ | (~self.inside).astype(np.uint8)      # treat the outer boundary as a known wall too
-        blocked = cv2.dilate(occ_plan, self.infl_k) > 0
-        r, c = self.to_cell(robot_xy)                          # treat the area right around the robot as unblocked
-        rr = int(0.12 / cfg.grid_res)
+        blocked = cv2.dilate(occ_plan, self.infl_fallback_k if fallback else self.infl_k) > 0
+        r, c = self.to_cell(robot_xy)
+        if 0 <= r < self.gn_y and 0 <= c < self.gn_x and blocked[r, c]:   # robot can be off the map past the exit
+            # Escape: the robot is already inside the inflated zone (pose error, or pushed by a collision). Only the
+            # cleared box below was reachable, so A* found no path and the robot spun in place for seconds.
+            # Open the inflated cells within `inflate` of the robot, but keep cells within escape_clear of a wall blocked
+            esc = np.zeros_like(occ_plan)
+            cv2.circle(esc, (c, r), int(cfg.inflate / cfg.grid_res), 1, -1)
+            near_wall = cv2.dilate(occ_plan, self.escape_k) > 0
+            blocked[(esc > 0) & ~near_wall] = False
+        rr = int(0.12 / cfg.grid_res)                          # treat the area right around the robot as unblocked
         blocked[max(r - rr, 0):r + rr + 1, max(c - rr, 0):c + rr + 1] = False
         gr, gc = self.to_cell(goal_xy)                         # treat the area around the goal as unblocked too
         gg = int(cfg.inflate / cfg.grid_res)
