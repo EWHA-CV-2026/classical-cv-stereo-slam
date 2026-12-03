@@ -46,6 +46,7 @@ import pybullet as p
 
 import run_navigation
 from experiments.depth_vs_distance import random_views
+from stereonav import depth_source
 from stereonav.config import Config
 from stereonav.maze import cell_center, farthest_cell, make_maze, wall_segments
 from stereonav.stereo import StereoMatcher
@@ -161,17 +162,17 @@ def collect(cfg, seeds, n_views):
 
 
 def drive(seeds):
-    """Drive with each variant (textured walls). run_navigation builds its own StereoMatcher, so the no-median
-    variant swaps the class used there for the duration of the run"""
+    """Drive with each variant (textured walls). run_navigation builds its own StereoMatcher (via depth_source), so
+    the no-median variant swaps the class used there for the duration of the run"""
     rows = []
     for name, _, s in VARIANTS:
         for seed in seeds:
             vc, cls = variant_cfg(Config(seed=seed), s)
-            run_navigation.StereoMatcher = cls
+            depth_source.StereoMatcher = cls
             try:
                 m = run_navigation.run(vc, record=False, verbose=False)
             finally:
-                run_navigation.StereoMatcher = StereoMatcher
+                depth_source.StereoMatcher = StereoMatcher
             rows.append(dict(variant=name, seed=seed, reached=m["reached"], sim_time_s=m["sim_time_s"],
                              collisions=m["collisions"], no_path=m["no_path"], map_iou_raw=m["map_iou_raw"],
                              map_iou_refined=m["map_iou_refined"], depth_rel_err_median=m["depth_rel_err_median"],

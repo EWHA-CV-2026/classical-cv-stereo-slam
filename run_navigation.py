@@ -16,6 +16,7 @@ Examples
     python run_navigation.py --seed 1 --stereo-mode single
     python run_navigation.py --seed 1 --pose vo
     python run_navigation.py --seed 1 --pose vo --yaw-correct
+    python run_navigation.py --seed 1 --camera d435i --depth-source d435i     # experiment 1: virtual D435i
 """
 import argparse
 import json
@@ -25,12 +26,12 @@ import time
 import imageio
 import numpy as np
 
-from stereonav.config import Config
+from stereonav.config import CAMERA_PRESETS, Config
+from stereonav.depth_source import DEPTH_SOURCES, make_depth_source
 from stereonav.evaluation import depth_error, gt_wall_grid, map_iou, wall_valid_ratio
 from stereonav.mapping import OccupancyMap
 from stereonav.maze import cell_center, farthest_cell, make_maze, wall_segments
 from stereonav.planner import astar
-from stereonav.stereo import StereoMatcher
 from stereonav.visualization import Visualizer
 from stereonav.vo import PlanarStereoVO, left_camera_extrinsic, pose_matrix, wrap_angle
 from stereonav.world import SimWorld
@@ -66,10 +67,11 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
     if verbose:
         print("\nseed %d | 출발 칸 %s → 목적지 칸 %s | 벽 %d개 (%s) | 매칭 %s | 위치 %s"
               % (cfg.seed, start, goal, len(world.wall_ids), cfg.wall_style, cfg.stereo_mode, pose_source))
+        print("카메라 %s | depth 출처 %s" % (cfg.camera, cfg.depth_source))
         print("초점거리 f = %.1f px, f·B = %.2f px·m, 최소 측정 거리 %.2f m"
               % (cfg.focal, cfg.focal * cfg.baseline, cfg.z_min))
 
-    matcher = StereoMatcher(cfg)
+    depth_src = make_depth_source(cfg)                         # our stereo (default) / ground truth / virtual D435i
     omap = OccupancyMap(cfg)
     vis = Visualizer(cfg, omap, goal_xy) if record else None
 
@@ -113,7 +115,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
         if step % perceive_every == 0:
             set_wheels(0, 0)
             L, R, gt, cam, seg, L_raw = world.render_stereo(raw=True)   # L_raw: no projected pattern (for VO)
-            ts = time.time(); est_depth, valid = matcher.compute_depth(L, R); stereo_time += time.time() - ts
+            ts = time.time(); est_depth, valid = depth_src.compute_depth(L, R, gt); stereo_time += time.time() - ts
             if vo is not None:
                 ts = time.time()
                 vo.set_pose(*est)                              # prediction: kept if tracking fails, checks new results
@@ -218,6 +220,8 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
         "wall_style": cfg.wall_style,
         "stereo_mode": cfg.stereo_mode,
         "projector": cfg.proj_pattern if cfg.projector else None,
+        "camera": cfg.camera,
+        "depth_source": cfg.depth_source,
         "pose_source": pose_source,
         "reached": bool(reached),
         "goal_dist_m": float(np.linalg.norm(goal_xy - gt_final)),   # actual distance to the goal at the end
@@ -268,6 +272,10 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
     tag = "seed%d_%s_%s" % (cfg.seed, cfg.wall_style, cfg.stereo_mode)
     if cfg.projector:
         tag += "_proj-%s" % cfg.proj_pattern
+    if cfg.camera != "default":                                # default camera / stereo keep the previous file names
+        tag += "_cam-%s" % cfg.camera
+    if cfg.depth_source != "stereo":
+        tag += "_depth-%s" % cfg.depth_source
     if pose_source != "gt":
         tag += "_" + pose_source                               # gt keeps the previous file names
     if yaw_correct:
@@ -308,6 +316,10 @@ def parse_args():
     ap.add_argument("--projector", action="store_true", help="무늬 투사(액티브 스테레오) 켜기")
     ap.add_argument("--pattern", choices=["bandpass", "dots", "noise", "stripes", "hstripes"],
                     default=Config.proj_pattern, help="투사 무늬 종류 (--projector와 함께 사용)")
+    ap.add_argument("--camera", choices=tuple(CAMERA_PRESETS), default="default",
+                    help="카메라 설정: 기본(default) / RealSense D435i 기하(d435i: 간격 50 mm, 시야각 87°×58°)")
+    ap.add_argument("--depth-source", choices=DEPTH_SOURCES, default=Config.depth_source,
+                    help="depth 출처: 우리 스테레오(stereo) / 정답(gt) / 가상 D435i(d435i)")
     ap.add_argument("--no-video", action="store_true", help="영상 프레임을 만들지 않음 (빠름, 실험용)")
     ap.add_argument("--out-dir", default="outputs")
     ap.add_argument("--fps", type=int, default=8)
@@ -316,8 +328,8 @@ def parse_args():
 
 if __name__ == "__main__":
     a = parse_args()
-    cfg = Config(seed=a.seed, max_sim_sec=a.max_sim_sec, wall_style=a.wall_style,
-                 stereo_mode=a.stereo_mode, use_wall_refine=not a.no_wall_refine,
-                 projector=a.projector, proj_pattern=a.pattern)
+    cfg = Config.from_camera(a.camera, seed=a.seed, max_sim_sec=a.max_sim_sec, wall_style=a.wall_style,
+                             stereo_mode=a.stereo_mode, use_wall_refine=not a.no_wall_refine,
+                             projector=a.projector, proj_pattern=a.pattern, depth_source=a.depth_source)
     run(cfg, record=not a.no_video, out_dir=a.out_dir, fps=a.fps, pose_source=a.pose, yaw_correct=a.yaw_correct,
         pos_correct=a.pos_correct)

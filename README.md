@@ -32,6 +32,7 @@ while driving. Ground-truth depth and ground-truth walls are used for evaluation
 | `stereonav/world.py` | PyBullet world, Husky robot, stereo cameras, wall style switching, wheel control | Shared |
 | `stereonav/stereo.py` | Stereo depth computation (single / Gaussian pyramid) | A |
 | `stereonav/projector.py` | Pattern projector (active stereo) and candidate patterns incl. Fourier-designed band-pass | A |
+| `stereonav/depth_source.py` | Depth source switch: our stereo / ground truth / virtual D435i (spec-based error model) | A |
 | `stereonav/mapping.py` | Occupancy map (obstacle/free counts, Canny + Hough wall refinement, planning grid) | B |
 | `stereonav/planner.py` | A* path planning | B |
 | `stereonav/vo.py` | Visual odometry (planned) | C |
@@ -132,11 +133,14 @@ Without this step, `python` may point to a different Python installation that ha
    python run_navigation.py --seed 1 --max-sim-sec 60         # limit simulated driving time
    python run_navigation.py --seed 1 --wall-style plain --projector                  # active stereo (band-pass pattern)
    python run_navigation.py --seed 1 --wall-style plain --projector --pattern dots   # other patterns: dots/noise/stripes/hstripes
+   python run_navigation.py --seed 1 --camera d435i                                  # D435i geometry (baseline 50 mm, FOV 87°×58°)
+   python run_navigation.py --seed 1 --camera d435i --depth-source d435i             # depth: stereo (ours, default) / gt / d435i (virtual)
 
    # Experiments
    python -m experiments.depth_check --seed 1                 # depth check table + depth_check.png
    python -m experiments.batch_eval --seeds 1 2 3 7           # multiple mazes → batch_*.csv
    python -m experiments.batch_eval --seeds 1 2 3 7 --wall-style plain --projector   # same, with pattern projection → batch_*_proj-bandpass.csv
+   python -m experiments.batch_eval --seeds 1 2 3 7 --camera d435i --depth-source d435i   # experiment 1 conditions → batch_*_cam-d435i_depth-d435i.csv
    python -m experiments.pattern_design --seed 1 --walls plain noise   # pattern spectra + depth table → pattern_*.png/csv
    python -m experiments.depth_vs_distance --seeds 1 2 3 --views 60    # error vs distance vs theory → depth_vs_distance.png/csv
    python -m experiments.depth_filter_ablation --seeds 1 2 3 --views 60 --drive-seeds 1 2   # filter ablation → depth_filter_ablation*.png/csv

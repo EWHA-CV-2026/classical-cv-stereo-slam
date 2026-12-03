@@ -65,6 +65,20 @@ class Config:
     proj_ref_dist: float = 1.0
     proj_dot_density: float = 0.15
 
+    # ---- Depth source / camera preset (team member A, 12/2) — see stereonav/depth_source.py ----
+    # camera            "default" (settings above) / "d435i" (RealSense D435i geometry, see CAMERA_PRESETS below)
+    #                   set it with Config.from_camera(name, ...) so the preset values are applied
+    # depth_source      "stereo" (our stereo matcher) / "gt" (simulator depth, upper bound) / "d435i" (virtual D435i)
+    # d435i_min_z/max_z valid range of the virtual D435i [m] (spec: min-Z 0.28 m at 1280×720, ideal range 0.3~3 m)
+    # d435i_rel_err_2m  relative depth error std at 2 m (spec: < 2%); grows with z² like any stereo camera
+    # d435i_noise_px    blur of the noise field [px] (0 = independent per pixel)
+    camera: str = "default"
+    depth_source: str = "stereo"
+    d435i_min_z: float = 0.28
+    d435i_max_z: float = 3.0
+    d435i_rel_err_2m: float = 0.02
+    d435i_noise_px: float = 0.0
+
     # ---- Map ----
     grid_res: float = 0.05       # size of one map cell [m]
     map_margin: float = 0.5      # margin outside the maze [m]
@@ -91,6 +105,13 @@ class Config:
     lookahead: float = 0.35      # path-following lookahead distance [m]
     goal_tol: float = 0.2        # distance for declaring the goal reached [m]
 
+    @classmethod
+    def from_camera(cls, camera="default", **overrides):
+        """Config with a camera preset applied; explicit overrides win over the preset"""
+        if camera not in CAMERA_PRESETS:
+            raise ValueError("camera must be one of %s" % (tuple(CAMERA_PRESETS),))
+        return cls(**{**CAMERA_PRESETS[camera], "camera": camera, **overrides})
+
     # ---- Camera intrinsics (computed automatically) ----
     @property
     def focal(self):
@@ -107,3 +128,13 @@ class Config:
     @property
     def z_min(self):
         return self.focal * self.baseline / self.max_disp
+
+
+# Camera presets (team member A, 12/2). "d435i" copies the D435i depth geometry: baseline 50 mm, FOV 87° × 58°.
+# The resolution stays near 320 px wide for CPU time (a real D435i uses 848×480 or 1280×720), so f·B is 8.5 instead of
+# 22~34 and our stereo error at 2 m is about 2~3× larger than with the default camera. 320×188 keeps the 87:58 FOV
+# ratio (horizontal 86.7°). max_disp 64 → z_min 0.13 m (still closer than the D435i's 0.28 m).
+CAMERA_PRESETS = {
+    "default": {},
+    "d435i": dict(cam_w=320, cam_h=188, cam_fov=58.0, baseline=0.05, max_disp=64),
+}
