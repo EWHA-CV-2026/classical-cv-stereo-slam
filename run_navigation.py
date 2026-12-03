@@ -4,11 +4,10 @@ The robot does not know the maze map; it only knows the goal coordinates.
 Every perceive_dt: render stereo → compute depth → update map → replan with A*; follow the path in between.
 Ground-truth depth and ground-truth walls are used for evaluation only.
 
-Robot pose source (--pose)
-    gt     : ground-truth pose from the simulation (default, same as before)
-    shadow : drive with the GT pose, run VO alongside and only record its error
-    vo     : drive with the VO pose (map, A* start, and control all use it). GT is used for evaluation only
-    In shadow/vo the pose between VO updates (and while VO fails) is predicted from the commanded speeds (v, w)
+Robot pose (--pose): gt (default) / shadow (drive with GT, only record VO) / vo (drive with VO; GT for evaluation)
+    Between VO updates the pose is predicted from the commanded (v, w).
+    --yaw-correct: yaw from wall directions (Manhattan axis observed at the start)
+    --pos-correct: also position from the robot's own map
 
 Examples
     python run_navigation.py --seed 1
@@ -16,6 +15,7 @@ Examples
     python run_navigation.py --seed 1 --no-wall-refine --wall-style plain
     python run_navigation.py --seed 1 --stereo-mode single
     python run_navigation.py --seed 1 --pose vo
+    python run_navigation.py --seed 1 --pose vo --yaw-correct
     python run_navigation.py --seed 1 --camera d435i --depth-source d435i     # experiment 1: virtual D435i
 """
 import argparse
@@ -37,8 +37,12 @@ from stereonav.vo import PlanarStereoVO, left_camera_extrinsic, pose_matrix, wra
 from stereonav.world import SimWorld
 
 POSE_SOURCES = ("gt", "shadow", "vo")
-# Skid-steer Husky turns only ~20–46% of the commanded yaw rate (wheels slip); used only for the prediction between VO updates
-YAW_RATE_SCALE = 0.4
+YAW_RATE_SCALE = 0.4      # Husky turns ~20–46% of the commanded yaw rate (wheel slip); for the prediction only
+# --pose vo arrival (success is still judged on the actual position with cfg.goal_tol)
+VO_STOP_TOL = 0.1         # stop when the estimate is this close to the goal (margin for the VO error)
+VO_ARRIVE_CONFIRM = 2     # on this many perception frames in a row
+VO_SLOW_RADIUS = 0.5      # slow down inside this radius
+VO_PRED_GATE_M = 0.2      # reject VO results this far from the prediction
 
 
 def camera_from_pose(x, y, yaw, z, T_base_cam):
@@ -48,9 +52,12 @@ def camera_from_pose(x, y, yaw, z, T_base_cam):
     return T[:3, 3].copy(), forward.copy(), -right, -down
 
 
-def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="gt"):
+def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="gt", yaw_correct=False,
+        pos_correct=False):
     if pose_source not in POSE_SOURCES:
         raise ValueError("pose_source must be one of %s" % (POSE_SOURCES,))
+    yaw_correct = (yaw_correct or pos_correct) and pose_source != "gt"   # pos_correct implies yaw_correct
+    pos_correct = pos_correct and yaw_correct
     # ---- Maze and world ----
     walls = make_maze(cfg.maze_w, cfg.maze_h, cfg.seed)
     start, goal = (0, 0), farthest_cell(walls, (0, 0))
@@ -73,10 +80,12 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
     vo, est = None, None
     if pose_source != "gt":
         p0, yaw0, _ = world.robot_pose()
-        vo = PlanarStereoVO(cfg, (p0[0], p0[1], yaw0), base_z=p0[2])
+        vo = PlanarStereoVO(cfg, (p0[0], p0[1], yaw0), base_z=p0[2], pred_gate_m=VO_PRED_GATE_M)
         est = np.array([p0[0], p0[1], yaw0])                   # estimated pose: VO + command prediction
         base_z, T_base_cam = p0[2], left_camera_extrinsic(cfg)
-    vo_ok, pose_errs, yaw_errs, vo_trace = [], [], [], []
+    # Map for VO's position correction: the driving map in vo mode; in shadow a separate map drawn with the VO pose
+    vo_map = OccupancyMap(cfg) if (pose_source == "shadow" and pos_correct) else omap
+    vo_ok, pose_errs, yaw_errs, vo_trace, yaw_ok, map_ok = [], [], [], [], [], []
     v_cmd, w_cmd = 0.0, 0.0
 
     frames, trail, depth_errs, valid_ratios, wall_valid_ratios = [], [], [], [], []
@@ -86,6 +95,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
     perceive_every = int(cfg.perceive_dt * 240)
     t0 = time.time(); stereo_time = 0.0; vo_time = 0.0
     reached = False
+    arrive_count = 0                                           # consecutive perception frames inside VO_STOP_TOL
 
     def set_wheels(v, w):
         nonlocal v_cmd, w_cmd
@@ -98,20 +108,36 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
             pos, yaw = np.array([est[0], est[1], base_z]), est[2]
         else:
             pos, yaw = gt_pos, gt_yaw
-        if np.linalg.norm(goal_xy - pos[:2]) < cfg.goal_tol:  # the robot stops when it believes it has arrived
+        if pose_source != "vo" and np.linalg.norm(goal_xy - pos[:2]) < cfg.goal_tol:   # gt/shadow: as before
             break
 
         # ---- Perception & replanning ----
         if step % perceive_every == 0:
             set_wheels(0, 0)
-            L, R, gt, cam, seg = world.render_stereo()
+            L, R, gt, cam, seg, L_raw = world.render_stereo(raw=True)   # L_raw: no projected pattern (for VO)
             ts = time.time(); est_depth, valid = depth_src.compute_depth(L, R, gt); stereo_time += time.time() - ts
             if vo is not None:
                 ts = time.time()
-                vo.set_pose(*est)                              # hand the prediction to VO (kept if tracking fails)
-                vo_pose, q = vo.update(L, est_depth, valid, time_s=step / 240)
+                vo.set_pose(*est)                              # prediction: kept if tracking fails, checks new results
+                # VO uses the image without the projected pattern (like a D435i RGB camera)
+                vo_pose, q = vo.update(L_raw, est_depth, valid, time_s=step / 240)
                 vo_time += time.time() - ts
                 est[:] = vo_pose                               # tracked: measured from the reference frame
+                corr = None
+                if yaw_correct:                                # before this frame enters the map
+                    yaw_err_before = float(np.degrees(wrap_angle(est[2] - gt_yaw)))   # evaluation only
+                    ts = time.time()
+                    corr = vo.manhattan_yaw_correction(est_depth, valid)
+                    yaw_ok.append(corr["yaw_ok"])
+                    if pos_correct:
+                        corr.update(vo.map_position_correction(est_depth, valid, vo_map.raw_occupancy(),
+                                                               (vo_map.gx0, vo_map.gy0), cfg.grid_res))
+                        map_ok.append(corr["map_ok"])
+                    vo_time += time.time() - ts
+                    est[:] = vo.get_pose()
+                    if vo_map is not omap:                     # shadow: update VO's own map
+                        cam_vo = camera_from_pose(est[0], est[1], est[2], base_z, T_base_cam)
+                        vo_map.update(vo_map.depth_to_points(est_depth, valid, cam_vo), cam_vo)
                 if q["status"] != "initialized":
                     vo_ok.append(q["ok"])
                 pose_errs.append(float(np.hypot(est[0] - gt_pos[0], est[1] - gt_pos[1])))
@@ -119,8 +145,9 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
                 vo_trace.append(dict(time_s=step / 240, gt_x=gt_pos[0], gt_y=gt_pos[1], gt_yaw=gt_yaw,
                                      est_x=est[0], est_y=est[1], est_yaw=est[2], pos_err_m=pose_errs[-1],
                                      yaw_err_deg=yaw_errs[-1],
-                                     **{k: q[k] for k in ("status", "matches", "usable_3d", "inliers",
-                                                          "inlier_ratio", "step_m", "step_yaw_deg")}))
+                                     **{k: q[k] for k in ("status", "motion_source", "matches", "usable_3d",
+                                                          "inliers", "inlier_ratio", "step_m", "step_yaw_deg")},
+                                     **({} if corr is None else dict(yaw_err_before_corr_deg=yaw_err_before, **corr))))
                 if pose_source == "vo":
                     cam = camera_from_pose(est[0], est[1], est[2], base_z, T_base_cam)
                     pos, yaw = np.array([est[0], est[1], base_z]), est[2]
@@ -143,18 +170,26 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
             if record:
                 frames.append(vis.compose(step / 240, trail, path_world, occ, blocked, path_cells,
                                           pos[:2], L, est_depth, valid, gt))
+            if pose_source == "vo":                            # arrival, right after a VO update
+                arrive_count = arrive_count + 1 if np.linalg.norm(goal_xy - pos[:2]) < VO_STOP_TOL else 0
+                if arrive_count >= VO_ARRIVE_CONFIRM:
+                    break
 
         # ---- Path following ----
         if step < recover_until:
             set_wheels(-0.2, 0)                                # recovery behavior: back up
+        elif arrive_count > 0:
+            set_wheels(0, 0)                                   # inside VO_STOP_TOL: hold and re-check
         elif path_world:
             dists = [np.linalg.norm(w - pos[:2]) for w in path_world]
             i0 = int(np.argmin(dists))
             tgt = next((w for w in path_world[i0:] if np.linalg.norm(w - pos[:2]) > cfg.lookahead), path_world[-1])
             d = tgt - pos[:2]
             err_yaw = (np.arctan2(d[1], d[0]) - yaw + np.pi) % (2 * np.pi) - np.pi
-            set_wheels(cfg.v_max * max(0.0, np.cos(err_yaw)) ** 6,
-                       np.clip(3.0 * err_yaw, -cfg.w_max, cfg.w_max))
+            v = cfg.v_max * max(0.0, np.cos(err_yaw)) ** 6
+            if pose_source == "vo":                            # slow down near the goal
+                v *= float(np.clip(np.linalg.norm(goal_xy - pos[:2]) / VO_SLOW_RADIUS, 0.3, 1.0))
+            set_wheels(v, np.clip(3.0 * err_yaw, -cfg.w_max, cfg.w_max))
         else:
             set_wheels(0, 0.8)                                 # no path: rotate in place and observe again
         world.step(); step += 1
@@ -189,6 +224,7 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
         "depth_source": cfg.depth_source,
         "pose_source": pose_source,
         "reached": bool(reached),
+        "goal_dist_m": float(np.linalg.norm(goal_xy - gt_final)),   # actual distance to the goal at the end
         "sim_time_s": round(step / 240, 1),
         "collisions": collisions,
         "contact_time_s": round(collision_steps / 240, 1),
@@ -211,6 +247,10 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
             "vo_pos_err_max_m": float(np.max(pose_errs)),
             "vo_yaw_err_mean_deg": float(np.mean(yaw_errs)),
             "vo_s_per_frame": vo_time / max(replans, 1),
+            "yaw_correct": yaw_correct,
+            "pos_correct": pos_correct,
+            "yaw_corr_rate": float(np.mean(yaw_ok)) if yaw_ok else None,     # share of frames with a yaw correction
+            "pos_corr_rate": float(np.mean(map_ok)) if map_ok else None,     # share of frames with a map position fix
         })
     if verbose:
         print("지도 IoU | 보정 전 %.3f | 보정 후 %.3f" % (metrics["map_iou_raw"], metrics["map_iou_refined"]))
@@ -238,12 +278,17 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
         tag += "_depth-%s" % cfg.depth_source
     if pose_source != "gt":
         tag += "_" + pose_source                               # gt keeps the previous file names
+    if yaw_correct:
+        tag += "_yawcorr"
+    if pos_correct:
+        tag += "_poscorr"
     with open(os.path.join(out_dir, "metrics_%s.json" % tag), "w") as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
     if vo_trace:                                               # per-perception VO log (shadow / vo)
         import csv
         with open(os.path.join(out_dir, "vo_trace_%s.csv" % tag), "w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=list(vo_trace[0])); w.writeheader(); w.writerows(vo_trace)
+            fields = list(dict.fromkeys(k for row in vo_trace for k in row))   # some keys only on some frames
+            w = csv.DictWriter(f, fieldnames=fields); w.writeheader(); w.writerows(vo_trace)
     if record and frames:
         frames += [frames[-1]] * 8
         video = os.path.join(out_dir, "stereo_nav_%s.mp4" % tag)
@@ -263,6 +308,10 @@ def parse_args():
                     help="depth 계산 방식: 전체 탐색(single) / Gaussian pyramid(pyramid)")
     ap.add_argument("--pose", choices=POSE_SOURCES, default="gt",
                     help="로봇 위치: 정답(gt) / 정답으로 주행 + VO 기록(shadow) / VO로 주행(vo)")
+    ap.add_argument("--yaw-correct", action="store_true",
+                    help="벽 방향(출발 시 관측한 Manhattan 축)으로 VO yaw 보정 (--pose shadow/vo에서만)")
+    ap.add_argument("--pos-correct", action="store_true",
+                    help="로봇이 만든 지도(점유 격자)에 맞춰 벽에 수직인 방향의 VO 위치 보정 (--yaw-correct 포함)")
     ap.add_argument("--no-wall-refine", action="store_true", help="Canny + Hough 벽 보정 끄기 (ablation)")
     ap.add_argument("--projector", action="store_true", help="무늬 투사(액티브 스테레오) 켜기")
     ap.add_argument("--pattern", choices=["bandpass", "dots", "noise", "stripes", "hstripes"],
@@ -282,4 +331,5 @@ if __name__ == "__main__":
     cfg = Config.from_camera(a.camera, seed=a.seed, max_sim_sec=a.max_sim_sec, wall_style=a.wall_style,
                              stereo_mode=a.stereo_mode, use_wall_refine=not a.no_wall_refine,
                              projector=a.projector, proj_pattern=a.pattern, depth_source=a.depth_source)
-    run(cfg, record=not a.no_video, out_dir=a.out_dir, fps=a.fps, pose_source=a.pose)
+    run(cfg, record=not a.no_video, out_dir=a.out_dir, fps=a.fps, pose_source=a.pose, yaw_correct=a.yaw_correct,
+        pos_correct=a.pos_correct)

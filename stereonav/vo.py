@@ -1,43 +1,44 @@
-"""Visual odometry — team member C
+"""Visual odometry: left RGB + stereo depth → robot pose (x, y, yaw). GT is never used here.
 
-Input : consecutive LEFT RGB frames + our stereo depth (StereoMatcher.compute_depth) + valid mask
-Method: SIFT matching → depth → 3D points in the robot base frame → project onto the ground plane (x, y)
-        → 2D rigid transform (rotation + translation) with RANSAC
-        → refine (tx, ty, yaw) by minimizing the reprojection error in pixels → accumulate over keyframes
-Output: estimated robot pose (x, y, yaw) in the world frame
+update(): SIFT matches to the keyframe → 3D points → ground-plane RANSAC → reprojection refinement
+          (PnP with one frame's depth as a fallback; the keyframe is only restarted on a frame with depth).
+          With pred_gate_m, results far from the prediction are rejected.
+manhattan_yaw_correction(): yaw from the current frame's local wall directions (walls parallel or perpendicular
+                            to an axis measured on the first frame; the world axes are not assumed).
+map_position_correction(): position across walls, fitted to the robot's own occupancy map.
 
-Course techniques: SIFT detector/descriptor, determining unknown transformations (2D rigid, SVD), RANSAC
-
-Reprojection refinement (refine=True)
-    Stereo depth error grows along the viewing ray (Δz ∝ z²), so the metric 3D–3D residual used by RANSAC is
-    dominated by depth noise, while SIFT keypoint positions are precise to a pixel or better. After RANSAC the
-    motion is refined on the inliers by minimizing the symmetric reprojection error
-    (reference 3D points → current image, current 3D points → reference image) with Gauss–Newton + Huber weights.
-Keyframes (keyframes=True)
-    The reference frame is kept while the motion since it is small and the overlap is good, so per-frame noise is
-    not accumulated while the robot moves slowly or stands still.
-Offline evaluation (seeds 0–9, 0.25 s interval): see experiments/vo_eval.py
-
-GT pose is never used inside this module. GT is used only by experiments/ for the initial pose and evaluation.
-
-Coordinate conventions
-- camera optical frame (OpenCV): X = right, Y = down, Z = forward
-- robot base frame: +X forward, +Y left, +Z up (same as world.py)
-
-How to use in the driving loop (planned for 11/28~29)
-    vo = PlanarStereoVO(cfg, initial_pose=(x0, y0, yaw0), base_z=z0)
-    ...
-    est, valid = matcher.compute_depth(L, R)
-    (x, y, yaw), q = vo.update(L, est, valid, time_s=step / 240)
-    cam = vo.camera_frame()        # same format as the 4th return value of world.render_stereo()
+Frames: camera X right, Y down, Z forward / robot base X forward, Y left, Z up.
 """
 import math
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
+
+# ---------- Tuning ----------
+# Tracking
+SIFT_FEATURES = 1600
+RANSAC_ITERATIONS = 300
+MAX_LOST_FRAMES = 6                             # failures in a row → restart the keyframe
+MAX_STEP_M, MAX_STEP_YAW_DEG = 0.50, 55.0       # implausible motion from the keyframe
+MOTION_MARGIN_M, YAW_MARGIN_DEG = 0.015, 3.0    # slack on the optional speed limits
+REFINE_ITERS, HUBER_PX = 10, 1.0                # reprojection refinement
+REFINE_MIN_SUPPORT = 0.8                        # share of RANSAC inliers the refined result must keep
+KF_STEP_M, KF_YAW_DEG = 0.12, 8.0               # new keyframe after this much motion
+KF_MIN_INLIERS, KF_MIN_INLIER_RATIO = 40, 0.5   # or this little overlap
+PRED_GATE_DEG = 15.0                            # yaw limit of the prediction check
+# Wall corrections
+YAW_MIN_WALL_M = 0.4                            # wall length needed for a yaw measurement
+YAW_AGREE_DEG, YAW_MIN_SUPPORT = 4.0, 0.6       # walls must agree (angle, length share)
+YAW_MAX_CORR_DEG = 20.0                         # applied at once up to this
+YAW_MAX_CONFIRMED_DEG = 40.0                    # beyond: ambiguous axis, not applied
+YAW_CONFIRM_FRAMES, YAW_CONFIRM_WINDOW, YAW_CONFIRM_SPREAD_DEG = 3, 5, 5.0   # in between: must repeat
+AXIS_FIRST_MIN_LEN_M, AXIS_FIRST_MIN_SUPPORT = 0.3, 0.5   # Manhattan axis from the first frame (agreeing wall, share)
+AXIS_MIN_LEN_M = 0.5                            # on later frames (with YAW_MIN_SUPPORT) if the first one fails
+MAP_MAX_CORR_M, MAP_GAIN = 0.06, 0.25           # map correction: max offset, applied share
 
 
-# ---------- Basic geometry ----------
+# ---------- Geometry ----------
 def wrap_angle(a):
     return float((a + np.pi) % (2 * np.pi) - np.pi)
 
@@ -54,13 +55,18 @@ def planar_pose(T):
     return float(T[0, 3]), float(T[1, 3]), wrap_angle(math.atan2(T[1, 0], T[0, 0]))
 
 
+def _rot_z(yaw):
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
 def camera_intrinsics(cfg):
     """Camera matrix K, same as config.py focal, cx, cy"""
     return np.array([[cfg.focal, 0, cfg.cx], [0, cfg.focal, cfg.cy], [0, 0, 1]], dtype=np.float64)
 
 
 def left_camera_extrinsic(cfg):
-    """T_base_cam: left camera optical frame → robot base frame (same mount as world.py camera_frame)"""
+    """T_base_cam: left camera optical frame → robot base frame"""
     T = np.eye(4)
     T[:3, :3] = [[0, 0, 1],      # columns = camera right, down, forward expressed in base coordinates
                  [-1, 0, 0],
@@ -69,9 +75,23 @@ def left_camera_extrinsic(cfg):
     return T
 
 
+def backproject_to_base(uv, depth, valid, K, T_base_cam, min_depth, max_depth):
+    """Pixels + depth → base-frame XYZ, validity mask"""
+    u, v = np.rint(uv).astype(int).T
+    H, W = depth.shape
+    ok = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+    z = np.zeros(len(uv))
+    z[ok] = depth[v[ok], u[ok]]
+    ok &= np.isfinite(z) & (z >= min_depth) & (z <= max_depth)
+    ok[ok] = valid[v[ok], u[ok]]
+    cam = np.column_stack(((uv[:, 0] - K[0, 2]) * z / K[0, 0], (uv[:, 1] - K[1, 2]) * z / K[1, 1], z))
+    base = cam @ T_base_cam[:3, :3].T + T_base_cam[:3, 3]
+    return base, ok
+
+
 # ---------- 2D rigid transform + RANSAC ----------
 def fit_rigid_2d(src, dst):
-    """Least-squares dst ≈ R @ src + t (SVD, no scale or reflection)"""
+    """Least-squares dst ≈ R @ src + t (SVD)"""
     a, b = src.mean(0), dst.mean(0)
     A, B = src - a, dst - b
     if np.linalg.norm(A) < 1e-9 or np.linalg.norm(B) < 1e-9:
@@ -86,8 +106,7 @@ def fit_rigid_2d(src, dst):
 
 def ransac_rigid_2d(src, dst, threshold_m=0.04, iterations=300, min_inliers=12,
                     min_pair_distance=0.05, rng=None):
-    """Sample 2 points → rigid transform hypothesis → count inliers by metric residual → refit on inliers
-    Returns: (R, t, inlier_mask) or None"""
+    """2-point RANSAC for a 2D rigid transform, refit on inliers. Returns (R, t, inlier_mask) or None"""
     if len(src) < max(2, min_inliers):
         return None
     rng = rng if rng is not None else np.random.default_rng(0)
@@ -122,60 +141,135 @@ def ransac_rigid_2d(src, dst, threshold_m=0.04, iterations=300, min_inliers=12,
     return R, t, mask
 
 
-def backproject_to_base(uv, depth, valid, K, T_base_cam, min_depth, max_depth):
-    """Pixel (u, v) + depth → camera XYZ → base XYZ (x, y, z), and a validity mask
-    RANSAC uses only (x, y): wall features are projected straight down onto the ground plane
-    (no ray–ground intersection). The full XYZ is used by the reprojection refinement."""
-    u, v = np.rint(uv).astype(int).T
+# ---------- Wall geometry (drift correction) ----------
+def wall_points_xy(depth, valid, K, T_base_cam, min_depth, max_depth, base_z=0.0, z_band=(0.08, 0.45)):
+    """Depth → base-frame (x, y) of points at wall height (world z_band, same as OccupancyMap)"""
     H, W = depth.shape
-    ok = (u >= 0) & (u < W) & (v >= 0) & (v < H)
-    z = np.zeros(len(uv))
-    z[ok] = depth[v[ok], u[ok]]
-    ok &= np.isfinite(z) & (z >= min_depth) & (z <= max_depth)
-    ok[ok] = valid[v[ok], u[ok]]
-    cam = np.column_stack(((uv[:, 0] - K[0, 2]) * z / K[0, 0], (uv[:, 1] - K[1, 2]) * z / K[1, 1], z))
-    base = cam @ T_base_cam[:3, :3].T + T_base_cam[:3, 3]
-    return base, ok
+    v, u = np.mgrid[0:H, 0:W]
+    uv = np.column_stack((u.ravel(), v.ravel())).astype(np.float64)
+    base, ok = backproject_to_base(uv, depth, valid, K, T_base_cam, min_depth, max_depth)
+    base = base[ok]
+    z = base[:, 2] + base_z
+    return base[(z > z_band[0]) & (z < z_band[1]), :2]
 
 
-def _rot_z(yaw):
-    c, s = math.cos(yaw), math.sin(yaw)
-    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+def downsample_xy(xy, cell=0.02):
+    """One averaged point per cell × cell square"""
+    if not len(xy):
+        return xy
+    _, ids = np.unique(np.floor(xy / cell).astype(np.int32), axis=0, return_inverse=True)
+    count = np.bincount(ids)
+    return np.column_stack([np.bincount(ids, weights=xy[:, k]) / count for k in range(2)])
+
+
+def local_wall_directions(xy, res=0.02, radius_m=0.06, max_flatness=0.1, min_extent_m=0.08, min_points=10):
+    """Wall direction every res (downsampled centers) from a PCA of the raw points within radius_m.
+    Corners, clutter and short fragments are dropped. Returns angles [rad] and lengths [m, res each] in the robot frame"""
+    if len(xy) < min_points:
+        return np.zeros(0), np.zeros(0)
+    tree = cKDTree(xy)
+    ang = []
+    for nb in tree.query_ball_point(downsample_xy(xy, res), radius_m):
+        if len(nb) < min_points:
+            continue
+        values, vectors = np.linalg.eigh(np.cov(xy[nb].T))
+        if values[0] < max_flatness * values[1] and values[1] >= min_extent_m ** 2 / 12:   # line-like and long enough
+            ang.append(math.atan2(vectors[1, 1], vectors[0, 1]))
+    return np.array(ang), np.full(len(ang), res)
+
+
+def axis_residual(a):
+    """Difference to the nearest multiple of 90°, in [-45°, 45°) [rad]"""
+    return (np.asarray(a) + np.pi / 4) % (np.pi / 2) - np.pi / 4
+
+
+def weighted_median(x, w):
+    i = np.argsort(x)
+    c = np.cumsum(w[i])
+    return float(x[i][np.searchsorted(c, 0.5 * c[-1])])
+
+
+def map_distance_field(occupancy, resolution):
+    """Distance [m] from each map cell center to the nearest occupied cell"""
+    free = np.where(np.asarray(occupancy, bool), 0, 255).astype(np.uint8)
+    return cv2.distanceTransform(free, cv2.DIST_L2, 5).astype(np.float64) * resolution
+
+
+def _sample_field(field, xy, origin, resolution):
+    """Bilinear distance and gradient at world points (between cell centers). Returns value, grad (N×2), inside"""
+    H, W = field.shape
+    fx = (xy[:, 0] - origin[0]) / resolution - 0.5
+    fy = (xy[:, 1] - origin[1]) / resolution - 0.5
+    x0, y0 = np.floor(fx).astype(int), np.floor(fy).astype(int)
+    inside = (x0 >= 0) & (x0 < W - 1) & (y0 >= 0) & (y0 < H - 1)
+    x0, y0 = np.clip(x0, 0, W - 2), np.clip(y0, 0, H - 2)
+    ax, ay = fx - x0, fy - y0
+    d00, d10 = field[y0, x0], field[y0, x0 + 1]
+    d01, d11 = field[y0 + 1, x0], field[y0 + 1, x0 + 1]
+    value = (1 - ax) * (1 - ay) * d00 + ax * (1 - ay) * d10 + (1 - ax) * ay * d01 + ax * ay * d11
+    gx = ((1 - ay) * (d10 - d00) + ay * (d11 - d01)) / resolution
+    gy = ((1 - ax) * (d01 - d00) + ax * (d11 - d10)) / resolution
+    return value, np.column_stack((gx, gy)), inside
+
+
+def match_distance_field(points, field, origin, resolution, initial_pose, gate_m=0.15):
+    """Fit wall points (robot frame) to the map's distance field for (x, y) at a fixed yaw (Gauss–Newton, Huber);
+    only observable directions move (not along a single wall). Returns (pose, quality) or None"""
+    if len(points) < 20:
+        return None
+    initial = np.asarray(initial_pose, dtype=float)
+    rotated = points @ _rot_z(initial[2])[:2, :2].T           # yaw is fixed
+    value, _, inside = _sample_field(field, rotated + initial[:2], origin, resolution)
+    near = inside & (value < gate_m)                          # points that belong to a mapped wall
+    if near.sum() < 20:
+        return None
+    pts = rotated[near]
+    pose = initial.copy()
+    for _ in range(15):
+        r, J, ok = _sample_field(field, pts + pose[:2], origin, resolution)
+        weight = ok * np.minimum(1., .02 / np.maximum(r, 1e-12))
+        values, vectors = np.linalg.eigh(J.T @ (weight[:, None] * J))
+        observed = values > max(values[-1] * .01, 1e-8)
+        if observed.sum() < 1:
+            break                                             # every point already on a wall
+        V = vectors[:, observed]
+        step = -V @ ((V.T @ (J.T @ (weight * r))) / values[observed])
+        if not np.isfinite(step).all() or np.linalg.norm(step) > .2:
+            return None
+        candidate = initial.copy()
+        candidate[:2] += V @ (V.T @ (pose[:2] + step - initial[:2]))
+        converged = np.max(np.abs(candidate - pose)) < 1e-5
+        pose = candidate
+        if converged:
+            break
+    r, J, ok = _sample_field(field, pts + pose[:2], origin, resolution)
+    inliers = ok & (r < .04)
+    if inliers.sum() < 20 or inliers.sum() / len(points) < .55:
+        return None
+    Ji = J[inliers]
+    values = np.linalg.eigvalsh(Ji.T @ Ji)
+    rank = int(np.sum(values > max(values[-1] * .01, 1e-8)))   # 1: one wall direction, 2: both
+    if np.median(r[inliers]) > .025 or rank < 1:
+        return None
+    return pose, dict(rank=rank, inliers=int(inliers.sum()), ratio=float(inliers.sum() / len(points)))
 
 
 # ---------- Visual odometry ----------
 class PlanarStereoVO:
-    """SIFT + stereo depth + RANSAC SE(2) + reprojection refinement
+    """Planar stereo VO with keyframes and wall-based corrections. Tuning values are the module constants;
+    pred_gate_m [m] turns on the prediction check (None: off)."""
 
-    The reference is the last keyframe. A tracked frame becomes the new keyframe when the motion since the
-    keyframe exceeds kf_step_m / kf_yaw_deg or the overlap gets weak (inliers < kf_min_inliers or inlier ratio
-    < kf_min_inlier_ratio); with keyframes=False every tracked frame becomes the reference (original behavior).
-    After max_lost_frames failures in a row the reference is replaced by the current frame while the pose is held
-    (no relocalization, so the error remains)
-    """
-
-    def __init__(self, cfg, initial_pose, base_z=0.0, *, ratio=0.75, threshold_m=0.04, iterations=300,
-                 min_inliers=12, min_inlier_ratio=0.35, nfeatures=1600, min_depth=None, max_depth=None,
-                 max_lost_frames=6, max_step_m=0.50, max_step_yaw_deg=55.0,
-                 max_speed_mps=None, max_yaw_rate_deg_s=None, motion_margin_m=0.015, yaw_margin_deg=3.0,
-                 refine=True, refine_iters=10, huber_px=1.0,
-                 keyframes=True, kf_step_m=0.12, kf_yaw_deg=8.0, kf_min_inliers=40, kf_min_inlier_ratio=0.5,
-                 seed=0):
+    def __init__(self, cfg, initial_pose, base_z=0.0, *, ratio=0.75, threshold_m=0.04, min_inliers=12,
+                 min_inlier_ratio=0.35, max_speed_mps=None, max_yaw_rate_deg_s=None, pred_gate_m=None, seed=0):
         self.K = camera_intrinsics(cfg)
         self.T_base_cam = left_camera_extrinsic(cfg)
         self.T_cam_base = np.linalg.inv(self.T_base_cam)
-        self.refine, self.refine_iters, self.huber_px = refine, refine_iters, huber_px
-        self.keyframes, self.kf_step_m, self.kf_yaw_deg = keyframes, kf_step_m, kf_yaw_deg
-        self.kf_min_inliers, self.kf_min_inlier_ratio = kf_min_inliers, kf_min_inlier_ratio
-        self.min_depth = cfg.z_min if min_depth is None else float(min_depth)
-        self.max_depth = cfg.max_range if max_depth is None else float(max_depth)
-        self.ratio, self.threshold_m, self.iterations = ratio, threshold_m, iterations
+        self.min_depth, self.max_depth = cfg.z_min, cfg.max_range
+        self.ratio, self.threshold_m = ratio, threshold_m
         self.min_inliers, self.min_inlier_ratio = min_inliers, min_inlier_ratio
-        self.max_lost_frames = max_lost_frames
-        self.max_step_m, self.max_step_yaw_deg = max_step_m, max_step_yaw_deg
         self.max_speed_mps, self.max_yaw_rate_deg_s = max_speed_mps, max_yaw_rate_deg_s
-        self.motion_margin_m, self.yaw_margin_deg = motion_margin_m, yaw_margin_deg
-        self.sift = cv2.SIFT_create(nfeatures=nfeatures, contrastThreshold=0.02)
+        self.pred_gate_m = pred_gate_m
+        self.sift = cv2.SIFT_create(nfeatures=SIFT_FEATURES, contrastThreshold=0.02)
         self.matcher = cv2.BFMatcher(cv2.NORM_L2)
         self.rng = np.random.default_rng(seed)
         self.base_z = float(base_z)
@@ -183,108 +277,54 @@ class PlanarStereoVO:
         self.reference = None
         self.lost_frames = 0
         self.last_time_s = None
-        self.last_match = None                                 # for visualization only
+        self.last_match = None                                 # for visualization (vo_eval.py)
+        self._wall_cache = None                                # wall points of the current frame
+        self._yaw_calls, self._yaw_large = 0, []               # large yaw corrections awaiting confirmation
+        self.wall_axis, self._axis_tries = None, 0             # Manhattan axis observed at the start [rad]
 
-    # ---- Pose outputs ----
+    # ---- Pose ----
     def get_pose(self):
         return planar_pose(self.T_world_base)
 
     def set_pose(self, x, y, yaw):
-        """Overwrite the current estimate, e.g. with a motion prediction between VO updates
-        A tracked frame is still measured from the reference frame, so this only matters when tracking fails"""
+        """Prediction before update(): kept if tracking fails, and checked against with pred_gate_m"""
         self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
 
-    def camera_frame(self):
-        """(left camera position, forward, left, up): same format as world.render_stereo() → usable by mapping"""
-        T = self.T_world_base @ self.T_base_cam
-        right, down, forward = T[:3, 0], T[:3, 1], T[:3, 2]
-        return T[:3, 3].copy(), forward.copy(), -right, -down
+    def rotate_yaw(self, d_yaw):
+        """Rotate pose and keyframe about the robot position (so the next tracked frame keeps it)"""
+        x, y, yaw = self.get_pose()
+        self.T_world_base = pose_matrix(x, y, yaw + d_yaw, self.base_z)
+        if self.reference is not None:
+            rx, ry, ryaw = planar_pose(self.reference["T_world_base"])
+            c, s = math.cos(d_yaw), math.sin(d_yaw)
+            dx, dy = rx - x, ry - y
+            self.reference["T_world_base"] = pose_matrix(x + c * dx - s * dy, y + s * dx + c * dy,
+                                                         ryaw + d_yaw, self.base_z)
 
-    # ---- Internals ----
-    def _features(self, rgb):
-        gray = cv2.cvtColor(np.asarray(rgb)[:, :, :3], cv2.COLOR_RGB2GRAY)
-        kp, desc = self.sift.detectAndCompute(gray, None)
-        return gray, kp, desc
+    def translate(self, dx, dy):
+        """Shift pose and keyframe by (dx, dy) (so the next tracked frame keeps it)"""
+        x, y, yaw = self.get_pose()
+        self.T_world_base = pose_matrix(x + dx, y + dy, yaw, self.base_z)
+        if self.reference is not None:
+            rx, ry, ryaw = planar_pose(self.reference["T_world_base"])
+            self.reference["T_world_base"] = pose_matrix(rx + dx, ry + dy, ryaw, self.base_z)
 
-    def _match(self, desc_ref, desc_cur):
-        """Lowe ratio test + one-to-one (each current feature used at most once)"""
-        if desc_ref is None or desc_cur is None or len(desc_ref) < 2 or len(desc_cur) < 2:
-            return []
-        cand = [p[0] for p in self.matcher.knnMatch(desc_ref, desc_cur, k=2)
-                if len(p) == 2 and p[0].distance < self.ratio * p[1].distance]
-        used, out = set(), []
-        for m in sorted(cand, key=lambda m: m.distance):
-            if m.trainIdx not in used:
-                used.add(m.trainIdx); out.append(m)
-        return out
-
-    def _motion_limits(self, dt):
-        max_step, max_yaw = self.max_step_m, self.max_step_yaw_deg
-        if self.max_speed_mps is not None:
-            max_step = min(max_step, self.max_speed_mps * dt + self.motion_margin_m)
-        if self.max_yaw_rate_deg_s is not None:
-            max_yaw = min(max_yaw, self.max_yaw_rate_deg_s * dt + self.yaw_margin_deg)
-        return max_step, max_yaw
-
-    def _set_reference(self, gray, kp, desc, depth, valid, time_s):
-        self.reference = dict(gray=gray, kp=kp, desc=desc, depth=depth, valid=valid,
-                              time_s=time_s, T_world_base=self.T_world_base.copy())
-
-    # ---- Reprojection refinement ----
-    def _project(self, X_base):
-        """Base-frame 3D points → left image pixels (u, v)"""
-        c = X_base @ self.T_cam_base[:3, :3].T + self.T_cam_base[:3, 3]
-        z = np.maximum(c[:, 2], 1e-3)
-        return np.column_stack((self.K[0, 0] * c[:, 0] / z + self.K[0, 2],
-                                self.K[1, 1] * c[:, 1] / z + self.K[1, 2]))
-
-    def _reproj_residual(self, p, P, C, puv, cuv):
-        """Motion p = (tx, ty, yaw): X_cur = Rz(yaw) · X_ref + t
-        Residual [px] = [reference points → current image, current points → reference image]"""
-        R, t = _rot_z(p[2]), np.array([p[0], p[1], 0.0])
-        a = self._project(P @ R.T + t) - cuv
-        b = self._project((C - t) @ R) - puv
-        return np.concatenate([a.ravel(), b.ravel()])
-
-    def _refine_reprojection(self, P, C, puv, cuv, R2, t2):
-        """Gauss–Newton with Huber IRLS weights over (tx, ty, yaw), numeric Jacobian (3 parameters)
-        Starts from the RANSAC solution; returns the refined (R 2×2, t 2)"""
-        p = np.array([t2[0], t2[1], math.atan2(R2[1, 0], R2[0, 0])])
-        eps = 1e-4
-        for _ in range(self.refine_iters):
-            r = self._reproj_residual(p, P, C, puv, cuv)
-            J = np.empty((len(r), 3))
-            for k in range(3):
-                dp = np.zeros(3); dp[k] = eps
-                J[:, k] = (self._reproj_residual(p + dp, P, C, puv, cuv) - r) / eps
-            a = np.abs(r)
-            w = np.where(a <= self.huber_px, 1.0, self.huber_px / np.maximum(a, 1e-12))
-            JW = J * w[:, None]
-            try:
-                step = np.linalg.solve(JW.T @ J + 1e-9 * np.eye(3), -JW.T @ r)
-            except np.linalg.LinAlgError:
-                break
-            p += step
-            if np.abs(step).max() < 1e-6:
-                break
-        c, s = math.cos(p[2]), math.sin(p[2])
-        return np.array([[c, -s], [s, c]]), p[:2].copy()
-
-    # ---- Main ----
+    # ---- Tracking ----
     def update(self, left_rgb, depth, valid, time_s):
-        """Returns: (x, y, yaw), q (quality diagnostics dict; q['ok'] is True if this frame was tracked)"""
+        """Returns (x, y, yaw), q (diagnostics; q['ok'] if tracked)"""
         time_s = float(time_s)
         if self.last_time_s is not None and time_s <= self.last_time_s:
             raise ValueError("time_s must be strictly increasing")
         self.last_time_s = time_s
         depth, valid = np.asarray(depth, np.float32), np.asarray(valid, bool)
         gray, kp, desc = self._features(left_rgb)
+        frame = (gray, kp, desc, depth, valid, time_s)
         q = dict(ok=False, status="initialized", features=len(kp), matches=0, usable_3d=0, inliers=0,
                  inlier_ratio=0.0, residual_median_m=np.nan, step_m=0.0, step_yaw_deg=0.0, reference_dt_s=np.nan,
-                 new_keyframe=False)
+                 new_keyframe=False, motion_source="stereo", reprojection_median_px=np.nan, refined=False)
         self.last_match = None
         if self.reference is None:
-            self._set_reference(gray, kp, desc, depth, valid, time_s)
+            self._set_reference(*frame)
             q["new_keyframe"] = True
             return self.get_pose(), q
 
@@ -300,58 +340,303 @@ class PlanarStereoVO:
                                          self.min_depth, self.max_depth)
             C, cok = backproject_to_base(cuv, depth, valid, self.K, self.T_base_cam,
                                          self.min_depth, self.max_depth)
-            good = pok & cok                                   # needs depth in both frames
-            P, C = P[good], C[good]
-            p, c = P[:, :2], C[:, :2]                          # ground-plane (x, y) for RANSAC
-            q.update(usable_3d=len(p), status="few_depth_pairs")
-            if len(p) >= self.min_inliers:
-                q["status"] = "ransac_failed"
-                fit = ransac_rigid_2d(p, c, self.threshold_m, self.iterations, self.min_inliers, rng=self.rng)
-                if fit is not None:
-                    R, t, mask = fit
-                    if self.refine:                            # RANSAC inliers → pixel reprojection refinement
-                        R, t = self._refine_reprojection(P[mask], C[mask], puv[good][mask], cuv[good][mask], R, t)
-                    res = np.linalg.norm(p @ R.T + t - c, axis=1)
-                    q.update(inliers=int(mask.sum()), inlier_ratio=float(mask.mean()),
-                             residual_median_m=float(np.median(res[mask])))
-                    self.last_match = dict(ref_gray=ref["gray"], cur_gray=gray,
-                                           ref_uv=puv[good], cur_uv=cuv[good], inliers=mask)
-                    # Static points: X_cur = T_cur_ref · X_ref → robot motion is its inverse
-                    T_cur_ref = np.eye(4)
-                    T_cur_ref[:2, :2], T_cur_ref[:2, 3] = R, t
-                    x, y, yaw = planar_pose(ref["T_world_base"] @ np.linalg.inv(T_cur_ref))
-                    px, py, pyaw = planar_pose(ref["T_world_base"])
-                    step, dyaw = math.hypot(x - px, y - py), math.degrees(abs(wrap_angle(yaw - pyaw)))
-                    q.update(step_m=step, step_yaw_deg=dyaw)
-                    max_step, max_yaw = self._motion_limits(dt)
-                    if q["inlier_ratio"] < self.min_inlier_ratio:
-                        q["status"] = "low_inlier_ratio"
-                    elif step > max_step or dyaw > max_yaw:
-                        q["status"] = "implausible_motion"
-                    else:
-                        self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
-                        new_kf = (not self.keyframes or step > self.kf_step_m or dyaw > self.kf_yaw_deg
-                                  or mask.sum() < self.kf_min_inliers
-                                  or q["inlier_ratio"] < self.kf_min_inlier_ratio)
-                        if new_kf:                             # otherwise keep measuring from the same keyframe
-                            self._set_reference(gray, kp, desc, depth, valid, time_s)
-                        self.lost_frames = 0
-                        q.update(ok=True, status="tracked", new_keyframe=new_kf)
-                        return self.get_pose(), q
+            if (self._track_stereo(ref, frame, P, C, pok & cok, puv, cuv, dt, q)
+                    or self._track_one_sided(ref, frame, P, C, pok, cok, puv, cuv, dt, q)):
+                self.lost_frames = 0
+                return self.get_pose(), q
 
         self.lost_frames += 1
-        if self.lost_frames >= self.max_lost_frames:          # keep the pose, restart from the current frame
-            self._set_reference(gray, kp, desc, depth, valid, time_s)
-            self.lost_frames = 0
-            q.update(status="reinitialized", new_keyframe=True)
+        if self.lost_frames >= MAX_LOST_FRAMES:          # keep the pose, restart the keyframe
+            pts = np.array([k.pt for k in kp]).reshape(-1, 2)
+            if backproject_to_base(pts, depth, valid, self.K, self.T_base_cam,
+                                   self.min_depth, self.max_depth)[1].sum() >= self.min_inliers:
+                self._set_reference(*frame)               # only a frame with depth can serve as keyframe
+                self.lost_frames = 0
+                q.update(status="reinitialized", new_keyframe=True)
         return self.get_pose(), q
 
+    def _track_stereo(self, ref, frame, P, C, good, puv, cuv, dt, q):
+        """Depth in both frames: ground-plane RANSAC + reprojection refinement"""
+        gray = frame[0]
+        P, C = P[good], C[good]
+        p, c = P[:, :2], C[:, :2]                              # ground plane
+        q.update(usable_3d=len(p), status="few_depth_pairs")
+        if len(p) < self.min_inliers:
+            return False
+        q["status"] = "ransac_failed"
+        fit = ransac_rigid_2d(p, c, self.threshold_m, RANSAC_ITERATIONS, self.min_inliers, rng=self.rng)
+        if fit is None:
+            return False
+        R, t, mask = fit
+        R2, t2 = self._refine_reprojection(P[mask], C[mask], puv[good][mask], cuv[good][mask], R, t)
+        mask2 = np.linalg.norm(p @ R2.T + t2 - c, axis=1) <= self.threshold_m
+        q["refined"] = bool((mask & mask2).sum() >= REFINE_MIN_SUPPORT * mask.sum())   # keeps the RANSAC inliers?
+        if q["refined"]:
+            R, t, mask = R2, t2, mask2
+        res = np.linalg.norm(p @ R.T + t - c, axis=1)
+        q.update(inliers=int(mask.sum()), inlier_ratio=float(mask.mean()),
+                 residual_median_m=float(np.median(res[mask])))
+        self.last_match = dict(ref_gray=ref["gray"], cur_gray=gray, ref_uv=puv[good], cur_uv=cuv[good], inliers=mask)
+        T_cur_ref = np.eye(4)                                  # X_cur = T_cur_ref · X_ref
+        T_cur_ref[:2, :2], T_cur_ref[:2, 3] = R, t
+        x, y, yaw, step, dyaw = self._pose_from_motion(ref, T_cur_ref)
+        q.update(step_m=step, step_yaw_deg=dyaw)
+        max_step, max_yaw = self._motion_limits(dt)
+        if q["inlier_ratio"] < self.min_inlier_ratio:
+            q["status"] = "low_inlier_ratio"
+            return False
+        if step > max_step or dyaw > max_yaw:
+            q["status"] = "implausible_motion"
+            return False
+        if self._disagrees_with_prediction(x, y, yaw, q):
+            q["status"] = "rejected_vs_prediction"             # a failure: PnP may still succeed
+            return False
+        self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
+        new_kf = (step > KF_STEP_M or dyaw > KF_YAW_DEG
+                  or mask.sum() < KF_MIN_INLIERS or q["inlier_ratio"] < KF_MIN_INLIER_RATIO)
+        if new_kf:
+            self._set_reference(*frame)
+        q.update(ok=True, status="tracked", new_keyframe=new_kf)
+        return True
 
-def estimate_motion(prev_left, prev_depth, cur_left, cur_depth, cfg):
-    """Interface agreed at kickoff (one pair of frames, no state)
-    Pixels with depth > 0 are treated as valid
-    Returns: motion in the previous robot frame (dx [m], dy [m], dyaw [rad]), or None if it fails"""
-    vo = PlanarStereoVO(cfg, (0.0, 0.0, 0.0))
-    vo.update(prev_left, prev_depth, np.asarray(prev_depth) > 0, time_s=0.0)
-    (x, y, yaw), q = vo.update(cur_left, cur_depth, np.asarray(cur_depth) > 0, time_s=1e-3)
-    return (x, y, yaw) if q["ok"] else None
+    def _track_one_sided(self, ref, frame, P, C, pok, cok, puv, cuv, dt, q):
+        """Fallback: one frame's depth + the other frame's pixels (PnP); most inliers wins"""
+        candidates = []
+        for name, points, source_uv, target_uv, usable, reverse in (
+                ("reference_depth", P, puv, cuv, pok, False),
+                ("current_depth", C, cuv, puv, cok, True)):
+            fit = self._one_sided_motion(points[usable], source_uv[usable], target_uv[usable])
+            if fit is None:
+                continue
+            T, mask, residual_px = fit
+            if reverse:
+                T = np.linalg.inv(T)                           # current-from-reference
+            x, y, yaw, step, dyaw = self._pose_from_motion(ref, T)
+            max_step, max_yaw = self._motion_limits(dt)
+            if step > max_step or dyaw > max_yaw or self._disagrees_with_prediction(x, y, yaw, {}):
+                continue
+            candidates.append((int(mask.sum()), -residual_px, name, usable, mask, x, y, yaw, step, dyaw))
+        if not candidates:
+            return False
+        count, neg_residual, name, usable, mask, x, y, yaw, step, dyaw = max(candidates, key=lambda c: c[:2])
+        self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
+        self.last_match = dict(ref_gray=ref["gray"], cur_gray=frame[0], ref_uv=puv[usable], cur_uv=cuv[usable],
+                               inliers=mask)
+        new_kf = bool(cok.sum() >= self.min_inliers)           # only if the current frame has depth
+        if new_kf:
+            self._set_reference(*frame)
+        q.update(ok=True, status="tracked", motion_source=name, usable_3d=int(usable.sum()),
+                 inliers=count, inlier_ratio=float(mask.mean()), residual_median_m=np.nan,
+                 reprojection_median_px=-neg_residual, step_m=step, step_yaw_deg=dyaw, new_keyframe=new_kf)
+        return True
+
+    def _one_sided_motion(self, points, source_uv, target_uv):
+        """PnP + RANSAC → planar motion, re-checked in pixels. Returns (T, mask, median px error) or None"""
+        if len(points) < self.min_inliers:
+            return None
+        if min(np.linalg.eigvalsh(np.cov(target_uv.T))) < 16.0:
+            return None                                        # collinear features
+        try:
+            ok, rvec, tvec, indices = cv2.solvePnPRansac(
+                np.ascontiguousarray(points, dtype=np.float64),
+                np.ascontiguousarray(target_uv, dtype=np.float64), self.K, None,
+                iterationsCount=RANSAC_ITERATIONS, reprojectionError=3.0,
+                confidence=0.99, flags=cv2.SOLVEPNP_EPNP)
+            if not ok or indices is None or len(indices) < self.min_inliers:
+                return None
+            ids = indices.ravel()
+            rvec, tvec = cv2.solvePnPRefineLM(points[ids], target_uv[ids], self.K, None, rvec, tvec)
+            camera_R, _ = cv2.Rodrigues(rvec)
+        except cv2.error:
+            return None
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = camera_R, tvec.ravel()
+        T = self.T_base_cam @ T
+        if not np.isfinite(T).all():
+            return None
+        tilt = math.acos(float(np.clip(T[2, 2], -1.0, 1.0)))
+        if tilt > math.radians(10.0) or abs(T[2, 3]) > 0.06:
+            return None
+        T = pose_matrix(T[0, 3], T[1, 3], math.atan2(T[1, 0], T[0, 0]))
+        transformed = points @ T[:3, :3].T + T[:3, 3]
+        camera = transformed @ self.T_cam_base[:3, :3].T + self.T_cam_base[:3, 3]
+        residual = np.linalg.norm(self._project(transformed) - target_uv, axis=1)
+        mask = (camera[:, 2] > 1e-3) & np.isfinite(residual) & (residual <= 3.0)
+        if mask.sum() < self.min_inliers or mask.mean() < self.min_inlier_ratio:
+            return None
+        if any(min(np.linalg.eigvalsh(np.cov(uv[mask].T))) < 16.0 for uv in (source_uv, target_uv)):
+            return None                                        # inliers must span the image
+        return T, mask, float(np.median(residual[mask]))
+
+    def _disagrees_with_prediction(self, x, y, yaw, q):
+        """True if (x, y, yaw) is far from the prediction (set_pose); off when pred_gate_m is None"""
+        if self.pred_gate_m is None:
+            return False
+        px, py, pyaw = self.get_pose()
+        d_pos, d_yaw = math.hypot(x - px, y - py), math.degrees(abs(wrap_angle(yaw - pyaw)))
+        q.update(pred_diff_m=d_pos, pred_diff_deg=d_yaw)
+        return d_pos > self.pred_gate_m or d_yaw > PRED_GATE_DEG
+
+    def _pose_from_motion(self, ref, T_cur_ref):
+        """World pose of the current frame and its step from the keyframe"""
+        x, y, yaw = planar_pose(ref["T_world_base"] @ np.linalg.inv(T_cur_ref))
+        px, py, pyaw = planar_pose(ref["T_world_base"])
+        return x, y, yaw, math.hypot(x - px, y - py), math.degrees(abs(wrap_angle(yaw - pyaw)))
+
+    def _features(self, rgb):
+        gray = cv2.cvtColor(np.asarray(rgb)[:, :, :3], cv2.COLOR_RGB2GRAY)
+        kp, desc = self.sift.detectAndCompute(gray, None)
+        return gray, kp, desc
+
+    def _match(self, desc_ref, desc_cur):
+        """Lowe ratio test, one-to-one"""
+        if desc_ref is None or desc_cur is None or len(desc_ref) < 2 or len(desc_cur) < 2:
+            return []
+        cand = [p[0] for p in self.matcher.knnMatch(desc_ref, desc_cur, k=2)
+                if len(p) == 2 and p[0].distance < self.ratio * p[1].distance]
+        used, out = set(), []
+        for m in sorted(cand, key=lambda m: m.distance):
+            if m.trainIdx not in used:
+                used.add(m.trainIdx); out.append(m)
+        return out
+
+    def _motion_limits(self, dt):
+        max_step, max_yaw = MAX_STEP_M, MAX_STEP_YAW_DEG
+        if self.max_speed_mps is not None:
+            max_step = min(max_step, self.max_speed_mps * dt + MOTION_MARGIN_M)
+        if self.max_yaw_rate_deg_s is not None:
+            max_yaw = min(max_yaw, self.max_yaw_rate_deg_s * dt + YAW_MARGIN_DEG)
+        return max_step, max_yaw
+
+    def _set_reference(self, gray, kp, desc, depth, valid, time_s):
+        self.reference = dict(gray=gray, kp=kp, desc=desc, depth=depth, valid=valid,
+                              time_s=time_s, T_world_base=self.T_world_base.copy())
+
+    # ---- Reprojection refinement ----
+    def _project(self, X_base):
+        """Base-frame points → pixels"""
+        c = X_base @ self.T_cam_base[:3, :3].T + self.T_cam_base[:3, 3]
+        z = np.maximum(c[:, 2], 1e-3)
+        return np.column_stack((self.K[0, 0] * c[:, 0] / z + self.K[0, 2],
+                                self.K[1, 1] * c[:, 1] / z + self.K[1, 2]))
+
+    def _reproj_residual(self, p, P, C, puv, cuv):
+        """Symmetric reprojection residual [px] for motion p = (tx, ty, yaw)"""
+        R, t = _rot_z(p[2]), np.array([p[0], p[1], 0.0])
+        a = self._project(P @ R.T + t) - cuv
+        b = self._project((C - t) @ R) - puv
+        return np.concatenate([a.ravel(), b.ravel()])
+
+    def _refine_reprojection(self, P, C, puv, cuv, R2, t2):
+        """Gauss–Newton (Huber weights) from the RANSAC solution; returns refined (R, t)"""
+        p = np.array([t2[0], t2[1], math.atan2(R2[1, 0], R2[0, 0])])
+        eps = 1e-4
+        for _ in range(REFINE_ITERS):
+            r = self._reproj_residual(p, P, C, puv, cuv)
+            J = np.empty((len(r), 3))
+            for k in range(3):
+                dp = np.zeros(3); dp[k] = eps
+                J[:, k] = (self._reproj_residual(p + dp, P, C, puv, cuv) - r) / eps
+            a = np.abs(r)
+            w = np.where(a <= HUBER_PX, 1.0, HUBER_PX / np.maximum(a, 1e-12))
+            JW = J * w[:, None]
+            try:
+                step = np.linalg.solve(JW.T @ J + 1e-9 * np.eye(3), -JW.T @ r)
+            except np.linalg.LinAlgError:
+                break
+            p += step
+            if np.abs(step).max() < 1e-6:
+                break
+        c, s = math.cos(p[2]), math.sin(p[2])
+        return np.array([[c, -s], [s, c]]), p[:2].copy()
+
+    # ---- Wall-based drift correction ----
+    def _wall_xy(self, depth, valid):
+        """Wall points of the current frame, computed once for both corrections"""
+        key = (self.last_time_s, id(depth))
+        if self._wall_cache is None or self._wall_cache[0] != key:
+            xy = wall_points_xy(np.asarray(depth, np.float32), np.asarray(valid, bool), self.K, self.T_base_cam,
+                                self.min_depth, self.max_depth, base_z=self.base_z)
+            self._wall_cache = (key, xy)
+        return self._wall_cache[1]
+
+    def _fix_wall_axis(self, depth, valid):
+        """Measure the Manhattan axis (wall direction modulo 90° in the VO world frame). Relaxed on the very first
+        frame (VO yaw = start yaw, no drift yet); later frames need the usual agreement. Returns an info dict"""
+        self._axis_tries += 1
+        info = dict(yaw_ok=False, yaw_status="fixing_axis", yaw_points=0, yaw_resid_deg=np.nan, yaw_corr_deg=0.0)
+        ang, length = local_wall_directions(self._wall_xy(depth, valid))
+        info["yaw_points"] = int(len(ang))
+        if not len(ang):
+            return info
+        r = axis_residual(self.get_pose()[2] + ang)
+        med = weighted_median(r, length)
+        agree = length[np.abs(axis_residual(r - med)) < math.radians(YAW_AGREE_DEG)].sum()
+        min_len, min_support = ((AXIS_FIRST_MIN_LEN_M, AXIS_FIRST_MIN_SUPPORT) if self._axis_tries == 1
+                                else (AXIS_MIN_LEN_M, YAW_MIN_SUPPORT))
+        if agree < min_len or agree / length.sum() < min_support:
+            return info
+        self.wall_axis = float(med)
+        info.update(yaw_status="axis_fixed", axis_deg=math.degrees(med))
+        return info
+
+    def manhattan_yaw_correction(self, depth, valid):
+        """Manhattan yaw: walls are parallel or perpendicular to the axis observed at the start, so yaw + wall angle
+        − axis must be a multiple of 90°. Large corrections must repeat; ambiguous ones (near 45°) are skipped.
+        Returns an info dict"""
+        if self.wall_axis is None:
+            return self._fix_wall_axis(depth, valid)
+        self._yaw_calls += 1
+        info = dict(yaw_ok=False, yaw_status="no_walls", yaw_points=0, yaw_resid_deg=np.nan, yaw_corr_deg=0.0)
+        ang, length = local_wall_directions(self._wall_xy(depth, valid))
+        info["yaw_points"] = int(len(ang))
+        if len(ang) == 0 or length.sum() < YAW_MIN_WALL_M:
+            return info
+        r = axis_residual(self.get_pose()[2] + ang - self.wall_axis)
+        med = weighted_median(r, length)
+        deg = math.degrees(med)
+        info["yaw_resid_deg"] = deg
+        if length[np.abs(axis_residual(r - med)) < math.radians(YAW_AGREE_DEG)].sum() / length.sum() < YAW_MIN_SUPPORT:
+            info["yaw_status"] = "disagree"
+            return info
+        status = "corrected"
+        if abs(deg) > YAW_MAX_CONFIRMED_DEG:
+            info["yaw_status"] = "ambiguous"
+            return info
+        if abs(deg) > YAW_MAX_CORR_DEG:                        # large: apply only once it repeats
+            self._yaw_large = [(k, v) for k, v in self._yaw_large if self._yaw_calls - k < YAW_CONFIRM_WINDOW]
+            self._yaw_large.append((self._yaw_calls, deg))
+            recent = [v for _, v in self._yaw_large[-YAW_CONFIRM_FRAMES:]]
+            if len(recent) < YAW_CONFIRM_FRAMES or np.ptp(recent) > YAW_CONFIRM_SPREAD_DEG:
+                info["yaw_status"] = "too_large"
+                return info
+            status = "corrected_confirmed"
+        self._yaw_large = []
+        self.rotate_yaw(-med)
+        info.update(yaw_ok=True, yaw_status=status, yaw_corr_deg=-deg)
+        return info
+
+    def map_position_correction(self, depth, valid, occupancy, origin, resolution):
+        """Fit the current wall points to the map's occupied cells (distance field) at the current yaw (call before
+        adding this frame to the map). Offsets up to MAP_MAX_CORR_M are applied with MAP_GAIN. Returns an info dict"""
+        info = dict(map_ok=False, map_status="map_empty", map_inliers=0, map_offset_m=np.nan, pos_dx_m=0.0, pos_dy_m=0.0)
+        if not np.any(occupancy):
+            return info
+        field = map_distance_field(occupancy, resolution)
+        points = downsample_xy(self._wall_xy(depth, valid))
+        fit = match_distance_field(points, field, origin, resolution, self.get_pose())
+        if fit is None:
+            info["map_status"] = "map_alignment_failed"
+            return info
+        candidate, quality = fit
+        x, y, _ = self.get_pose()
+        dx, dy = candidate[0] - x, candidate[1] - y
+        offset = math.hypot(dx, dy)
+        info.update(map_inliers=quality["inliers"], map_offset_m=offset)
+        if offset > MAP_MAX_CORR_M:
+            info["map_status"] = "too_large"
+            return info
+        self.translate(MAP_GAIN * dx, MAP_GAIN * dy)
+        info.update(map_ok=True, map_status="partial" if quality["rank"] < 2 else "map_matched",
+                    pos_dx_m=float(MAP_GAIN * dx), pos_dy_m=float(MAP_GAIN * dy))
+        return info
