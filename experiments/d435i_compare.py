@@ -37,7 +37,7 @@ from stereonav.config import Config
 
 D435I = dict(baseline=0.050, hfov=87.0, vfov=58.0, res=[(1280, 720), (848, 480)], min_z=0.28, range=(0.3, 3.0),
              acc_z=2.0, acc_rel=0.02, max_disp=126)   # max_disp: assumed; consistent with min-Z ≈ 0.28 m at 1280×720
-COLORS = ["#257de0", "#f47230"]
+COLORS = ["#257de0", "#f47230", "#00b894"]          # same slots as depth_vs_distance.py
 SPEC_COLOR, GRID_COLOR, TEXT2 = "#191919", "#e6e6e6", "#666666"
 
 
@@ -107,7 +107,8 @@ def plot(cfg, table, meas, acc, path):
     spec = D435I["acc_rel"] * D435I["acc_z"] * (zz / D435I["acc_z"]) ** 2
     ax.plot(zz, 100 * spec, "--", color=SPEC_COLOR, lw=1.3, label="D435i spec (≤ 2 % at 2 m)")
     ax.plot([D435I["acc_z"]], [100 * D435I["acc_rel"] * D435I["acc_z"]], "D", color=SPEC_COLOR, ms=6)
-    names = {"textured wall, passive": "Ours: cameras only", "plain wall, projector (bandpass)": "Ours: + projector"}
+    names = {"textured wall, passive": "Ours: cameras only", "plain wall, projector (bandpass)": "Ours: + projector",
+             "textured wall, projector (bandpass)": "Ours: textured wall + projector"}
     for (label, rows), col in zip(meas.items(), COLORS):
         rows = [r for r in rows if r[0] <= 3.0]
         ax.plot([r[0] for r in rows], [100 * r[1] for r in rows], "-o", color=col, lw=2, ms=4,
