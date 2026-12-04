@@ -1,7 +1,7 @@
 """Visual odometry: left RGB + stereo depth → robot pose (x, y, yaw). GT is never used here.
 
-update(): SIFT matches to the keyframe → 3D points → ground-plane RANSAC → reprojection refinement
-          (PnP with one frame's depth as a fallback; the keyframe is only restarted on a frame with depth).
+update(): SIFT matches to the previous tracked frame → 3D points → ground-plane RANSAC → reprojection refinement
+          (PnP with one frame's depth as a fallback; only a frame with depth becomes the next reference).
           With pred_gate_m, results far from the prediction are rejected.
 manhattan_yaw_correction(): yaw from the current frame's local wall directions (walls parallel or perpendicular
                             to an axis measured on the first frame; the world axes are not assumed).
@@ -19,13 +19,11 @@ from scipy.spatial import cKDTree
 # Tracking
 SIFT_FEATURES = 1600
 RANSAC_ITERATIONS = 300
-MAX_LOST_FRAMES = 6                             # failures in a row → restart the keyframe
-MAX_STEP_M, MAX_STEP_YAW_DEG = 0.50, 55.0       # implausible motion from the keyframe
+MAX_LOST_FRAMES = 6                             # failures in a row → restart the reference
+MAX_STEP_M, MAX_STEP_YAW_DEG = 0.50, 55.0       # implausible motion from the reference
 MOTION_MARGIN_M, YAW_MARGIN_DEG = 0.015, 3.0    # slack on the optional speed limits
 REFINE_ITERS, HUBER_PX = 10, 1.0                # reprojection refinement
 REFINE_MIN_SUPPORT = 0.8                        # share of RANSAC inliers the refined result must keep
-KF_STEP_M, KF_YAW_DEG = 0.12, 8.0               # new keyframe after this much motion
-KF_MIN_INLIERS, KF_MIN_INLIER_RATIO = 40, 0.5   # or this little overlap
 PRED_GATE_DEG = 15.0                            # yaw limit of the prediction check
 # Wall corrections
 YAW_MIN_WALL_M = 0.4                            # wall length needed for a yaw measurement
@@ -256,7 +254,7 @@ def match_distance_field(points, field, origin, resolution, initial_pose, gate_m
 
 # ---------- Visual odometry ----------
 class PlanarStereoVO:
-    """Planar stereo VO with keyframes and wall-based corrections. Tuning values are the module constants;
+    """Planar frame-to-frame stereo VO with wall-based corrections. Tuning values are the module constants;
     pred_gate_m [m] turns on the prediction check (None: off)."""
 
     def __init__(self, cfg, initial_pose, base_z=0.0, *, ratio=0.75, threshold_m=0.04, min_inliers=12,
@@ -291,7 +289,7 @@ class PlanarStereoVO:
         self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
 
     def rotate_yaw(self, d_yaw):
-        """Rotate pose and keyframe about the robot position (so the next tracked frame keeps it)"""
+        """Rotate pose and reference frame about the robot position (so the next tracked frame keeps it)"""
         x, y, yaw = self.get_pose()
         self.T_world_base = pose_matrix(x, y, yaw + d_yaw, self.base_z)
         if self.reference is not None:
@@ -302,7 +300,7 @@ class PlanarStereoVO:
                                                          ryaw + d_yaw, self.base_z)
 
     def translate(self, dx, dy):
-        """Shift pose and keyframe by (dx, dy) (so the next tracked frame keeps it)"""
+        """Shift pose and reference frame by (dx, dy) (so the next tracked frame keeps it)"""
         x, y, yaw = self.get_pose()
         self.T_world_base = pose_matrix(x + dx, y + dy, yaw, self.base_z)
         if self.reference is not None:
@@ -321,11 +319,10 @@ class PlanarStereoVO:
         frame = (gray, kp, desc, depth, valid, time_s)
         q = dict(ok=False, status="initialized", features=len(kp), matches=0, usable_3d=0, inliers=0,
                  inlier_ratio=0.0, residual_median_m=np.nan, step_m=0.0, step_yaw_deg=0.0, reference_dt_s=np.nan,
-                 new_keyframe=False, motion_source="stereo", reprojection_median_px=np.nan, refined=False)
+                 motion_source="stereo", reprojection_median_px=np.nan, refined=False)
         self.last_match = None
         if self.reference is None:
             self._set_reference(*frame)
-            q["new_keyframe"] = True
             return self.get_pose(), q
 
         ref = self.reference
@@ -346,13 +343,13 @@ class PlanarStereoVO:
                 return self.get_pose(), q
 
         self.lost_frames += 1
-        if self.lost_frames >= MAX_LOST_FRAMES:          # keep the pose, restart the keyframe
+        if self.lost_frames >= MAX_LOST_FRAMES:          # keep the pose, restart the reference
             pts = np.array([k.pt for k in kp]).reshape(-1, 2)
             if backproject_to_base(pts, depth, valid, self.K, self.T_base_cam,
                                    self.min_depth, self.max_depth)[1].sum() >= self.min_inliers:
-                self._set_reference(*frame)               # only a frame with depth can serve as keyframe
+                self._set_reference(*frame)               # only a frame with depth can serve as reference
                 self.lost_frames = 0
-                q.update(status="reinitialized", new_keyframe=True)
+                q.update(status="reinitialized")
         return self.get_pose(), q
 
     def _track_stereo(self, ref, frame, P, C, good, puv, cuv, dt, q):
@@ -392,11 +389,8 @@ class PlanarStereoVO:
             q["status"] = "rejected_vs_prediction"             # a failure: PnP may still succeed
             return False
         self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
-        new_kf = (step > KF_STEP_M or dyaw > KF_YAW_DEG
-                  or mask.sum() < KF_MIN_INLIERS or q["inlier_ratio"] < KF_MIN_INLIER_RATIO)
-        if new_kf:
-            self._set_reference(*frame)
-        q.update(ok=True, status="tracked", new_keyframe=new_kf)
+        self._set_reference(*frame)                            # frame-to-frame: this frame is the next reference
+        q.update(ok=True, status="tracked")
         return True
 
     def _track_one_sided(self, ref, frame, P, C, pok, cok, puv, cuv, dt, q):
@@ -422,12 +416,11 @@ class PlanarStereoVO:
         self.T_world_base = pose_matrix(x, y, yaw, self.base_z)
         self.last_match = dict(ref_gray=ref["gray"], cur_gray=frame[0], ref_uv=puv[usable], cur_uv=cuv[usable],
                                inliers=mask)
-        new_kf = bool(cok.sum() >= self.min_inliers)           # only if the current frame has depth
-        if new_kf:
+        if cok.sum() >= self.min_inliers:                      # only a frame with depth can serve as reference
             self._set_reference(*frame)
         q.update(ok=True, status="tracked", motion_source=name, usable_3d=int(usable.sum()),
                  inliers=count, inlier_ratio=float(mask.mean()), residual_median_m=np.nan,
-                 reprojection_median_px=-neg_residual, step_m=step, step_yaw_deg=dyaw, new_keyframe=new_kf)
+                 reprojection_median_px=-neg_residual, step_m=step, step_yaw_deg=dyaw)
         return True
 
     def _one_sided_motion(self, points, source_uv, target_uv):
@@ -478,7 +471,7 @@ class PlanarStereoVO:
         return d_pos > self.pred_gate_m or d_yaw > PRED_GATE_DEG
 
     def _pose_from_motion(self, ref, T_cur_ref):
-        """World pose of the current frame and its step from the keyframe"""
+        """World pose of the current frame and its step from the reference frame"""
         x, y, yaw = planar_pose(ref["T_world_base"] @ np.linalg.inv(T_cur_ref))
         px, py, pyaw = planar_pose(ref["T_world_base"])
         return x, y, yaw, math.hypot(x - px, y - py), math.degrees(abs(wrap_angle(yaw - pyaw)))
