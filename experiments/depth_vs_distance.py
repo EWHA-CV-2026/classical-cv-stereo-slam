@@ -11,14 +11,19 @@ This script checks both on wall pixels and fits the exponent of Δz ∝ z^k (the
 [Data]
 Random viewpoints (random position within each cell, random heading) in several mazes.
 Only wall pixels (selected via segmentation) with a valid depth are used; ground-truth depth is for evaluation only.
-Conditions: textured walls + passive stereo, plain walls + projected pattern (bandpass)
+Conditions: textured walls + passive stereo, plain walls + projected pattern (bandpass),
+            textured walls + projected pattern (bandpass)
+Camera: --camera default (baseline 15 cm) or d435i (baseline 50 mm, FOV 87° × 58°, team member A, 12/3).
+        The virtual D435i spec (stereonav/depth_source.py: error std 2% at 2 m, growing with z²) is drawn as a
+        grey reference line in ① and ②. Its median absolute error is 0.674 σ (Gaussian noise).
 
 [Outputs]
-depth_vs_distance.png   4 panels read as one story: ① matching error [px] vs z (flat), ② depth error [cm] vs z
-                        with the z² theory, ③ matching error vs wall angle, ④ valid ratio vs z
-depth_vs_distance.csv   per condition × distance bin
+depth_vs_distance[_cam-d435i].png   4 panels read as one story: ① matching error [px] vs z (flat), ② depth error
+                                    [cm] vs z with the z² theory, ③ matching error vs wall angle, ④ valid ratio vs z
+depth_vs_distance[_cam-d435i].csv   per condition × distance bin
 
 Run: python -m experiments.depth_vs_distance --seeds 1 2 3 --views 60
+     python -m experiments.depth_vs_distance --seeds 1 2 3 --views 60 --camera d435i     # experiment 1
 """
 import argparse
 import csv
@@ -31,7 +36,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pybullet as p
 
-from stereonav.config import Config
+from stereonav.config import CAMERA_PRESETS, Config
 from stereonav.maze import cell_center, farthest_cell, make_maze, wall_segments
 from stereonav.stereo import StereoMatcher
 from stereonav.world import SimWorld
@@ -39,9 +44,12 @@ from stereonav.world import SimWorld
 CONDITIONS = [  # (label, wall style, projector pattern or None)
     ("textured wall, passive", "noise", None),
     ("plain wall, projector (bandpass)", "plain", "bandpass"),
+    ("textured wall, projector (bandpass)", "noise", "bandpass"),
 ]
-COLORS = ["#257de0", "#f47230"]                     # categorical slots 1, 2
+COLORS = ["#257de0", "#f47230", "#00b894"]          # categorical slots 1, 2, 3
 THEORY_COLOR, GRID_COLOR, TEXT2 = "#6b6b6b", "#e6e6e6", "#5c5c5c"
+SPEC_COLOR = "#8a8a8a"                              # virtual D435i reference line
+GAUSS_MED = 0.6745                                  # median |x| of a unit Gaussian
 
 
 def random_views(cfg, n, rng):
@@ -151,15 +159,17 @@ def angle_table(d_err, angle):
     return out
 
 
-def main(seeds, n_views, z_max, bin_w, out_dir):
-    cfg = Config()
+def main(seeds, n_views, z_max, bin_w, out_dir, camera="default"):
+    cfg = Config.from_camera(camera)
+    suffix = "" if camera == "default" else "_cam-%s" % camera
     fB = cfg.focal * cfg.baseline
     edges = np.arange(cfg.z_min, z_max + 1e-9, bin_w)
     data = collect(cfg, seeds, n_views, z_max)
     os.makedirs(out_dir, exist_ok=True)
 
     results = {}
-    print("\nf·B = %.2f px·m, z_min = %.2f m, %d views × %d mazes" % (fB, cfg.z_min, n_views, len(seeds)))
+    print("\ncamera %s | f·B = %.2f px·m, z_min = %.2f m, %d views × %d mazes"
+          % (camera, fB, cfg.z_min, n_views, len(seeds)))
     for label, (gt, est, slant, gt_all, angle) in data.items():
         rows = bin_stats(gt, est, slant, gt_all, edges, fB)
         ok = [r for r in rows if "abs_err_med" in r]
@@ -191,7 +201,9 @@ def main(seeds, n_views, z_max, bin_w, out_dir):
         for lo, hi, n, e in results[label]["angle"]:
             print("    %2d ~ %2d°  %8d px   |Δd| med %.3f px" % (lo, hi, n, e))
 
-    with open(os.path.join(out_dir, "depth_vs_distance.csv"), "w", newline="") as f:
+    csv_path = os.path.join(out_dir, "depth_vs_distance%s.csv" % suffix)
+    png_path = os.path.join(out_dir, "depth_vs_distance%s.png" % suffix)
+    with open(csv_path, "w", newline="") as f:
         keys = ["z", "n", "valid", "abs_err_med", "rel_err_med", "disp_err_med", "disp_err_p90", "gross",
                 "slant_med", "frontal_frac", "disp_err_frontal", "abs_err_frontal"]
         w = csv.writer(f); w.writerow(["condition"] + keys + ["theory_abs_err"])
@@ -199,8 +211,8 @@ def main(seeds, n_views, z_max, bin_w, out_dir):
             for r in res["rows"]:
                 w.writerow([label] + [r.get(k, "") for k in keys] + [r["z"] ** 2 / fB * res["sigma_d"]])
 
-    plot(results, fB, z_max, cfg, os.path.join(out_dir, "depth_vs_distance.png"))
-    print("\n저장:", os.path.join(out_dir, "depth_vs_distance.png"), os.path.join(out_dir, "depth_vs_distance.csv"))
+    plot(results, fB, z_max, cfg, png_path)
+    print("\n저장:", png_path, csv_path)
 
 
 def plot(results, fB, z_max, cfg, path):
@@ -213,7 +225,8 @@ def plot(results, fB, z_max, cfg, path):
     ③ walls seen at an angle are matched worse,
     ④ how much of the wall gets a depth at all."""
     names = {CONDITIONS[0][0]: "Textured wall, cameras only (passive)",
-             CONDITIONS[1][0]: "Plain wall + pattern projector (active)"}
+             CONDITIONS[1][0]: "Plain wall + pattern projector (active)",
+             CONDITIONS[2][0]: "Textured wall + pattern projector (active)"}
     fig, axes = plt.subplots(2, 2, figsize=(12, 9.2))
     (a, b), (c, d) = axes
     z_data = max(r["z"] for res in results.values() for r in res["rows"] if "abs_err_med" in r)
@@ -230,9 +243,7 @@ def plot(results, fB, z_max, cfg, path):
         # ① pixel error vs distance (walls facing the camera): theory = flat line
         a.plot([r["z"] for r in okf], [r["disp_err_frontal"] for r in okf], "-o", color=col, lw=2, ms=4,
                label=name)
-        a.axhline(res["sigma_d"], color=col, lw=1, ls="--")
-        a.text(z_data + 0.1, res["sigma_d"] - 0.006, "typical %.2f px" % res["sigma_d"], color=TEXT2,
-               fontsize=8, ha="right", va="top")
+        a.axhline(res["sigma_d"], color=col, lw=1, ls="--")       # typical value is printed and saved in the CSV
         # ② depth error [cm] vs distance with the z² theory
         b.plot([r["z"] for r in okf], [100 * r["abs_err_frontal"] for r in okf], "-o", color=col, lw=2, ms=4,
                label=name)
@@ -243,9 +254,17 @@ def plot(results, fB, z_max, cfg, path):
         # ④ valid ratio
         d.plot([r["z"] for r in ok], [100 * r["valid"] for r in ok], "-o", color=col, lw=2, ms=4, label=name)
 
+    # Virtual D435i (spec model in stereonav/depth_source.py): σ(z) = rel_2m · z² / 2 m, median |error| = 0.674 σ.
+    # In matching-error units of *this* camera that is a constant: Δd = Δz · f·B / z²
+    spec_med = GAUSS_MED * cfg.d435i_rel_err_2m / 2.0                  # median |Δz| / z² [1/m]
+    spec_lbl = "Virtual D435i (spec: %.0f %% at 2 m)" % (100 * cfg.d435i_rel_err_2m)
+    a.axhline(spec_med * fB, color=SPEC_COLOR, lw=1.5, ls=":", label=spec_lbl)
+    zs = np.linspace(cfg.d435i_min_z, min(cfg.d435i_max_z, z_data), 200)
+    b.plot(zs, 100 * spec_med * zs ** 2, ":", color=SPEC_COLOR, lw=1.5, label=spec_lbl)
+
     header(a, "① Matching error stays about the same at any distance",
            "How many pixels the left↔right match is off (walls facing the camera).\n"
-           "Dashed = theory: constant. Lower = sharper matching.")
+           "Dashed = each condition's typical error (theory: constant). Lower = sharper matching.")
     a.set(xlabel="distance to wall [m]", ylabel="matching error [px]", ylim=(0, None))
 
     header(b, "② …but far away, each pixel costs more depth",
@@ -270,14 +289,16 @@ def plot(results, fB, z_max, cfg, path):
 
     for ax in (a, b, d):                             # the map only uses depths up to max_range
         ax.axvspan(cfg.max_range, ax.get_xlim()[1], color="#f3f3f3", zorder=0)
-        top = ax is a                                # ① has free space at the top, ②④ at the bottom
+        top = ax is not d                            # ①② have free space at the top, ④ at the bottom
         ax.text(cfg.max_range + 0.05, 0.97 if top else 0.02, "not used for the map (> %.0f m)" % cfg.max_range,
                 transform=ax.get_xaxis_transform(), fontsize=8, color=TEXT2, va="top" if top else "bottom")
     for ax in (a, b, c, d):
         ax.grid(True, color=GRID_COLOR, lw=0.8); ax.set_axisbelow(True)
     handles, labels = a.get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper center", ncol=2, frameon=False, fontsize=10)
-    fig.tight_layout(rect=(0, 0, 1, 0.95), h_pad=3, w_pad=3)
+    fig.text(0.99, 0.005, "camera: baseline %.0f mm, f·B = %.1f px·m" % (1000 * cfg.baseline, fB),
+             ha="right", va="bottom", fontsize=8.5, color=TEXT2)
+    fig.tight_layout(rect=(0, 0.02, 1, 0.93), h_pad=3, w_pad=3)
     fig.savefig(path, dpi=150)
 
 
@@ -287,6 +308,8 @@ if __name__ == "__main__":
     ap.add_argument("--views", type=int, default=60, help="random viewpoints per maze")
     ap.add_argument("--z-max", type=float, default=4.0, help="farthest distance to evaluate [m]")
     ap.add_argument("--bin", type=float, default=0.2, help="distance bin width [m]")
+    ap.add_argument("--camera", choices=tuple(CAMERA_PRESETS), default="default",
+                    help="camera preset: default / d435i (baseline 50 mm, FOV 87x58)")
     ap.add_argument("--out-dir", default="outputs")
     a = ap.parse_args()
-    main(a.seeds, a.views, a.z_max, a.bin, a.out_dir)
+    main(a.seeds, a.views, a.z_max, a.bin, a.out_dir, a.camera)
