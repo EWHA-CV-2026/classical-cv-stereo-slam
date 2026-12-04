@@ -43,7 +43,7 @@ while driving. Ground-truth depth and ground-truth walls are used for evaluation
 | `experiments/depth_vs_distance.py` | Depth error vs distance compared with the stereo error theory Δz ≈ z²/(f·B)·Δd (passive vs projected) | A |
 | `experiments/depth_filter_ablation.py` | Turn the stereo filters off one at a time: holes, wrong depths, fake obstacle points, driving | A |
 | `experiments/d435i_compare.py` | Compare our simulated stereo camera with the RealSense D435i spec (uses depth_vs_distance.csv) | A |
-| `experiments/batch_eval.py` | Run multiple mazes without video and collect metrics into CSV | B |
+| `experiments/batch_eval.py` | Run multiple mazes (and condition grids) without video; per-maze CSV + per-condition `summary.csv` | B |
 
 ## Setup (Windows, Anaconda) — first time only
 
@@ -138,7 +138,9 @@ Without this step, `python` may point to a different Python installation that ha
 
    # Experiments
    python -m experiments.depth_check --seed 1                 # depth check table + depth_check.png
-   python -m experiments.batch_eval --seeds 1 2 3 7           # multiple mazes → batch_*.csv
+   python -m experiments.batch_eval --seeds 0-9               # multiple mazes → batch_*.csv + summary.csv (success rate, collisions, IoU, ...)
+   python -m experiments.batch_eval --seeds 0-9 --pose vo --projector --pos-correct   # VO driving, the team's main condition
+   python -m experiments.batch_eval --seeds 0-9 --pose vo --pos-correct --grid projector=0,1 wall_refine=0,1   # ablation: every combination → one summary.csv
    python -m experiments.batch_eval --seeds 1 2 3 7 --wall-style plain --projector   # same, with pattern projection → batch_*_proj-bandpass.csv
    python -m experiments.batch_eval --seeds 1 2 3 7 --camera d435i --depth-source d435i   # experiment 1 conditions → batch_*_cam-d435i_depth-d435i.csv
    python -m experiments.pattern_design --seed 1 --walls plain noise   # pattern spectra + depth table → pattern_*.png/csv
