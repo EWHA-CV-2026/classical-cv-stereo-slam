@@ -240,13 +240,22 @@ updates, position correction or yaw correction in the driving loop of `run_navig
 scale k_ω (`YAW_RATE_SCALE` in `run_navigation.py`, default 0.4) to 0.3 or 0.5. All runs use our stereo depth, the
 default camera, textured walls with the projector on, and mazes 0–49.
 
-### Table 5: projected patterns
+### Table 5 and Fig. 3: projected patterns
 
 100 viewpoints (every cell of maze 1 × 4 directions), ground-truth pose, default camera. Prints the table and saves
-`pattern_spectra.png`, `pattern_depth.png` and `pattern_depth.csv` (`stripes` = vertical, `hstripes` = horizontal).
+`pattern_spectra.png` (Fig. 3), `pattern_depth.png` and `pattern_depth.csv` (`stripes` = vertical, `hstripes` = horizontal).
 
 ```bash
 python -m experiments.pattern_design --seed 1 --walls plain noise
+```
+
+### Fig. 4: depth error vs distance (D435i geometry)
+
+Mazes 1–3, 60 random viewpoints each, D435i camera (5 cm baseline), distances up to 4 m in 0.2 m bins. Saves
+`depth_vs_distance_cam-d435i.png` and `depth_vs_distance_cam-d435i.csv`.
+
+```bash
+python -m experiments.depth_vs_distance --seeds 1 2 3 --views 60 --camera d435i
 ```
 
 ## Outputs
