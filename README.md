@@ -152,6 +152,8 @@ Other settings can be changed via the defaults in `stereonav/config.py`.
 ## Reproducing the Report Tables
 
 All commands run from the project root with the `stereonav` environment active.
+Results may differ slightly from the report depending on the machine and software environment
+(e.g. CPU, operating system, library versions).
 
 **Before you start**
 - **Run time.** One maze takes about 1–6 minutes, so a 50-maze condition takes several hours.
@@ -205,15 +207,8 @@ python -m experiments.batch_eval --seeds 0-49 --depth-source d435i --out-dir out
 
 ### Table 3: ground-truth pose vs VO pose
 
-Our stereo depth, default camera (15 cm), textured walls, projector on, mazes 0–49. Both rows are already produced
-by Tables 1 and 2:
-
-| Row | Run |
-| --- | --- |
-| VO | Table 1, `outputs/table1/`, condition `noise_pyramid_proj-bandpass_vo_yawcorr_poscorr` |
-| GT | Table 2 (15 cm), `outputs/table2_15cm/`, condition `noise_pyramid_proj-bandpass` |
-
-To run them on their own:
+Our stereo depth, default camera (15 cm), textured walls, projector on, mazes 0–49. The VO row uses the same
+condition as the "Ours / Textured / On" row of Table 1.
 
 ```bash
 python -m experiments.batch_eval --seeds 0-49 --projector --pose vo --pos-correct --out-dir outputs/table3   # VO
