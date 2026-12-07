@@ -46,7 +46,7 @@ def main(seed=1, out_dir="outputs"):
             tiles.append(np.hstack([L, colorize(est, valid), colorize(gt)]))
     world.set_wall_style(cfg.wall_style)
 
-    print("%-6s %-8s %8s %10s %12s %12s" % ("벽", "방식", "시간[s]", "상대오차", "depth 획득률", "벽 획득률"))
+    print("%-6s %-8s %8s %10s %12s %12s" % ("wall", "mode", "time[s]", "rel. err", "depth valid", "wall valid"))
     for style, mode, dt, err, vr, wr in rows:
         print("%-6s %-8s %8.3f %9.1f%% %11.0f%% %11.0f%%"
               % (style, mode, dt, 100 * (err if err is not None else np.nan), 100 * vr, 100 * (wr or 0)))
@@ -60,7 +60,7 @@ def main(seed=1, out_dir="outputs"):
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "depth_check.png")
     cv2.imwrite(path, cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
-    print("그림 저장:", path)
+    print("figure saved:", path)
 
 
 if __name__ == "__main__":

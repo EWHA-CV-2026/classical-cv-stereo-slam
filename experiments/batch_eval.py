@@ -194,16 +194,16 @@ def fmt(v, spec):
 
 
 def print_summary(s):
-    print("  → 성공 %d/%d (%s) | 평균 충돌 %s | 성공 주행 평균 %s | 경로 없음 %s | 지도 IoU %s / %s | 벽 획득률 %s%s"
+    print("  → success %d/%d (%s) | mean collisions %s | mean time (successful runs) %s | no path %s | map IoU %s / %s | wall valid %s%s"
           % (s["reached"], s["n"], fmt(None if s["success_rate"] is None else 100 * s["success_rate"], "%.0f%%"),
              fmt(s["collisions_mean"], "%.1f"), fmt(s["sim_time_success_mean_s"], "%.1fs"),
              fmt(s["no_path_mean"], "%.1f"), fmt(s["map_iou_raw_mean"], "%.3f"), fmt(s["map_iou_refined_mean"], "%.3f"),
              fmt(None if s["wall_valid_ratio_mean"] is None else 100 * s["wall_valid_ratio_mean"], "%.0f%%"),
-             "" if s["vo_pos_err_rmse_m_mean"] is None else " | VO 위치 오차 %.2fm" % s["vo_pos_err_rmse_m_mean"]))
+             "" if s["vo_pos_err_rmse_m_mean"] is None else " | VO position error %.2fm" % s["vo_pos_err_rmse_m_mean"]))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="여러 미로 일괄 평가 + 조건별 요약 (summary.csv)")
+    ap = argparse.ArgumentParser(description="Batch evaluation over mazes + per-condition summary (summary.csv)")
     ap.add_argument("--seeds", nargs="+", default=["1", "2", "3", "7"], help="e.g. 0-9, or 0 1 2, or 0,3,7")
     ap.add_argument("--wall-style", choices=CONDITION_KEYS["wall_style"], default=Config.wall_style)
     ap.add_argument("--stereo-mode", choices=CONDITION_KEYS["stereo_mode"], default=Config.stereo_mode)
@@ -237,21 +237,21 @@ def main():
 
     os.makedirs(a.out_dir, exist_ok=True)
     summary_path = os.path.join(a.out_dir, "summary.csv")
-    print("조건 %d개 × 미로 %d개 → %s" % (len(conditions), len(seeds), summary_path))
+    print("%d conditions × %d mazes → %s" % (len(conditions), len(seeds), summary_path))
 
     for i, c in enumerate(conditions, 1):
         tag = condition_tag(c)
         path = os.path.join(a.out_dir, "batch_%s.csv" % tag)
         done = {} if a.rerun else {int(r["seed"]): r for r in read_csv(path)}
         print("\n[%d/%d] %s%s" % (i, len(conditions), tag,
-                                 " (이미 저장된 미로 %d개는 건너뜀)" % len(set(done) & set(seeds)) if done else ""))
+                                 " (skipping %d mazes already saved)" % len(set(done) & set(seeds)) if done else ""))
         for seed in seeds:
             if seed in done:
                 continue
             row = run_one(c, seed, a.max_sim_sec, a.out_dir)
             done[seed] = row
             write_csv(path, COLUMNS, [done[k] for k in sorted(done)])       # saved after every maze
-            print("  seed %d | 성공 %s | %.1fs | 충돌 %d | 경로 없음 %d | IoU %.3f"
+            print("  seed %d | success %s | %.1fs | collisions %d | no path %d | IoU %.3f"
                   % (seed, row["reached"], row["sim_time_s"], row["collisions"], row["no_path"], row["map_iou_raw"]))
 
         rows = [done[s] for s in seeds if s in done]                          # summarize the requested seeds only
@@ -260,7 +260,7 @@ def main():
         summary = [r for r in read_csv(summary_path) if r["condition"] != tag] + [s]
         write_csv(summary_path, SUMMARY_COLUMNS, summary)
 
-    print("\n요약표 → %s" % summary_path)
+    print("\nsummary → %s" % summary_path)
 
 
 if __name__ == "__main__":

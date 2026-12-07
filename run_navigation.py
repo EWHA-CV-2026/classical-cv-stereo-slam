@@ -71,10 +71,10 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
     segments = wall_segments(walls, cfg.maze_w, cfg.maze_h, cfg.cell)
     world = SimWorld(cfg, segments, cell_center(start, cfg.cell), goal_xy)
     if verbose:
-        print("\nseed %d | 출발 칸 %s → 목적지 칸 %s | 벽 %d개 (%s) | 매칭 %s | 위치 %s"
+        print("\nseed %d | start cell %s → goal cell %s | %d walls (%s) | matching %s | pose %s"
               % (cfg.seed, start, goal, len(world.wall_ids), cfg.wall_style, cfg.stereo_mode, pose_source))
-        print("카메라 %s | depth 출처 %s" % (cfg.camera, cfg.depth_source))
-        print("초점거리 f = %.1f px, f·B = %.2f px·m, 최소 측정 거리 %.2f m"
+        print("camera %s | depth source %s" % (cfg.camera, cfg.depth_source))
+        print("focal length f = %.1f px, f·B = %.2f px·m, min measurable depth %.2f m"
               % (cfg.focal, cfg.focal * cfg.baseline, cfg.z_min))
 
     depth_src = make_depth_source(cfg)                         # our stereo (default) / ground truth / virtual D435i
@@ -272,18 +272,18 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
             "pos_corr_rate": float(np.mean(map_ok)) if map_ok else None,     # share of frames with a map position fix
         })
     if verbose:
-        print("지도 IoU | 보정 전 %.3f | 보정 후 %.3f" % (metrics["map_iou_raw"], metrics["map_iou_refined"]))
-        print("목적지 도착: %s | 주행 시간(시뮬레이션) %.1fs | 벽 충돌 %d회 (접촉 시간 합계 %.1fs)"
+        print("map IoU | raw %.3f | refined %.3f" % (metrics["map_iou_raw"], metrics["map_iou_refined"]))
+        print("reached goal: %s | driving time (simulated) %.1fs | wall collisions %d (total contact time %.1fs)"
               % (reached, metrics["sim_time_s"], collisions, metrics["contact_time_s"]))
-        print("재계획 %d회 | depth 상대오차(중앙값) %.1f%% | 측정 범위 내 depth 획득률 %.0f%%"
+        print("replans %d | depth relative error (median) %.1f%% | depth valid ratio in range %.0f%%"
               % (replans, 100 * (metrics["depth_rel_err_median"] or 0), 100 * (metrics["depth_valid_ratio"] or 0)))
-        print("출구 %s%s | 바깥벽 선 밖으로 %.2f m" % (goal, exit_side, beyond))
+        print("exit %s%s | %.2f m beyond the outer wall line" % (goal, exit_side, beyond))
         if metrics["wall_valid_ratio"] is not None:
-            print("벽 픽셀 depth 획득률 %.0f%% (벽이 2m 안에 보인 프레임 기준)" % (100 * metrics["wall_valid_ratio"]))
-        print("스테레오 계산 평균 %.2fs/프레임 | 전체 계산 시간 %.0fs" % (metrics["stereo_s_per_frame"], metrics["wall_time_s"]))
-        print("경로 없음 횟수: %d / 재계획 %d회 | 목적지 칸이 막혔나: %s" % (no_path, replans, metrics["goal_blocked"]))
+            print("wall pixel depth valid ratio %.0f%% (frames with a wall within 2 m)" % (100 * metrics["wall_valid_ratio"]))
+        print("stereo time %.2fs/frame | total wall-clock time %.0fs" % (metrics["stereo_s_per_frame"], metrics["wall_time_s"]))
+        print("no path: %d of %d replans | goal cell blocked: %s" % (no_path, replans, metrics["goal_blocked"]))
         if vo is not None:
-            print("VO 위치 오차 | RMSE %.2fm | 최종 %.2fm | 최대 %.2fm | 평균 yaw 오차 %.1f° | tracking %.0f%% | %.2fs/프레임"
+            print("VO position error | RMSE %.2fm | final %.2fm | max %.2fm | mean yaw error %.1f° | tracking %.0f%% | %.2fs/frame"
                   % (metrics["vo_pos_err_rmse_m"], metrics["vo_pos_err_final_m"], metrics["vo_pos_err_max_m"],
                      metrics["vo_yaw_err_mean_deg"], 100 * (metrics["vo_tracking_rate"] or 0), metrics["vo_s_per_frame"]))
 
@@ -315,32 +315,32 @@ def run(cfg, record=True, out_dir="outputs", fps=8, verbose=True, pose_source="g
         imageio.mimsave(video, frames, fps=fps, macro_block_size=1)
         metrics["video"] = video
         if verbose:
-            print("영상 저장:", video)
+            print("video saved:", video)
     return metrics
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(description="스테레오 Depth 카메라 기반 미로 자율주행")
-    ap.add_argument("--seed", type=int, default=Config.seed, help="미로 모양")
-    ap.add_argument("--max-sim-sec", type=float, default=Config.max_sim_sec, help="최대 주행 시간(시뮬레이션)")
+    ap = argparse.ArgumentParser(description="Maze navigation with a classical stereo depth camera")
+    ap.add_argument("--seed", type=int, default=Config.seed, help="maze layout")
+    ap.add_argument("--max-sim-sec", type=float, default=Config.max_sim_sec, help="max driving time (simulated) [s]")
     ap.add_argument("--wall-style", choices=["noise", "plain"], default=Config.wall_style)
     ap.add_argument("--stereo-mode", choices=["single", "pyramid"], default=Config.stereo_mode,
-                    help="depth 계산 방식: 전체 탐색(single) / Gaussian pyramid(pyramid)")
+                    help="depth matching: full search (single) / Gaussian pyramid (pyramid)")
     ap.add_argument("--pose", choices=POSE_SOURCES, default="gt",
-                    help="로봇 위치: 정답(gt) / 정답으로 주행 + VO 기록(shadow) / VO로 주행(vo)")
+                    help="robot pose: ground truth (gt) / drive with GT, record VO (shadow) / drive with VO (vo)")
     ap.add_argument("--yaw-correct", action="store_true",
-                    help="벽 방향(출발 시 관측한 Manhattan 축)으로 VO yaw 보정 (--pose shadow/vo에서만)")
+                    help="correct VO yaw with wall directions (Manhattan axes seen at the start; --pose shadow/vo only)")
     ap.add_argument("--pos-correct", action="store_true",
-                    help="로봇이 만든 지도(점유 격자)에 맞춰 벽에 수직인 방향의 VO 위치 보정 (--yaw-correct 포함)")
-    ap.add_argument("--wall-refine", action="store_true", help="Canny + Hough 벽 보정 켜기 (ablation, 기본은 꺼짐)")
-    ap.add_argument("--projector", action="store_true", help="무늬 투사(액티브 스테레오) 켜기")
+                    help="correct VO position perpendicular to walls against the robot's own occupancy map (implies --yaw-correct)")
+    ap.add_argument("--wall-refine", action="store_true", help="enable Canny + Hough wall refinement (ablation, off by default)")
+    ap.add_argument("--projector", action="store_true", help="enable pattern projection (active stereo)")
     ap.add_argument("--pattern", choices=["bandpass", "dots", "noise", "stripes", "hstripes"],
-                    default=Config.proj_pattern, help="투사 무늬 종류 (--projector와 함께 사용)")
+                    default=Config.proj_pattern, help="projected pattern (use with --projector)")
     ap.add_argument("--camera", choices=tuple(CAMERA_PRESETS), default="default",
-                    help="카메라 설정: 기본(default) / RealSense D435i 기하(d435i: 간격 50 mm, 시야각 87°×58°)")
+                    help="camera preset: default / RealSense D435i geometry (d435i: baseline 50 mm, FOV 87°×58°)")
     ap.add_argument("--depth-source", choices=DEPTH_SOURCES, default=Config.depth_source,
-                    help="depth 출처: 우리 스테레오(stereo) / 정답(gt) / 가상 D435i(d435i)")
-    ap.add_argument("--no-video", action="store_true", help="영상 프레임을 만들지 않음 (빠름, 실험용)")
+                    help="depth source: our stereo (stereo) / ground truth (gt) / virtual D435i (d435i)")
+    ap.add_argument("--no-video", action="store_true", help="do not render video frames (faster, for experiments)")
     ap.add_argument("--out-dir", default="outputs")
     ap.add_argument("--fps", type=int, default=8)
     return ap.parse_args()
