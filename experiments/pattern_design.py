@@ -154,7 +154,7 @@ def main(seed, walls_list, modes, out_dir):
                       % (style, pat, mode, 100 * np.median(errs) if errs else np.nan,
                          100 * np.mean([r["valid"] for r in rs]), 100 * np.mean(wvs) if wvs else np.nan,
                          np.mean([r["time"] for r in rs])))
-    print("저장:", os.path.join(out_dir, "pattern_spectra.png"), os.path.join(out_dir, "pattern_depth.png"),
+    print("saved:", os.path.join(out_dir, "pattern_spectra.png"), os.path.join(out_dir, "pattern_depth.png"),
           os.path.join(out_dir, "pattern_depth.csv"))
 
 

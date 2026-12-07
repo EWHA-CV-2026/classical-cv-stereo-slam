@@ -212,7 +212,7 @@ def main(seeds, n_views, z_max, bin_w, out_dir, camera="default"):
                 w.writerow([label] + [r.get(k, "") for k in keys] + [r["z"] ** 2 / fB * res["sigma_d"]])
 
     plot(results, fB, z_max, cfg, png_path)
-    print("\n저장:", png_path, csv_path)
+    print("\nsaved:", png_path, csv_path)
 
 
 def plot(results, fB, z_max, cfg, path):
